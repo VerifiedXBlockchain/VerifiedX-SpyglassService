@@ -3,6 +3,7 @@ from unittest import mock
 import requests
 
 from django.test import TestCase, override_settings
+from django.core.cache import cache
 
 from rbx.models import VbtcV2Token
 from rbx.tests import make_token
@@ -671,6 +672,102 @@ class VbtcV2CeremonySessionsTests(TestCase):
                 "ShareDistributionTimestamp": 101,
             }
         )
+
+    DELEGATED = {
+        **{k: v for k, v in PREPARED.items() if k not in ("StartBodyMessage", "RetrySessions")},
+        "DelegationMessage": "DKG-DELEGATE|testnet|cer-1|xCoord",
+        "RetrySessions": [
+            {
+                "SessionId": "s-2",
+                "StartMessage": "s-2.xA.102",
+                "StartTimestamp": 102,
+                "ShareDistributionMessage": "s-2.xA.103",
+                "ShareDistributionTimestamp": 103,
+                "ContractUid": "uid-2",
+                "DelegationMessage": "DKG-DELEGATE|testnet|uid-2|xCoord",
+            }
+        ],
+    }
+
+    def _signed_reruns(self, rerun):
+        return {
+            "ceremony_id": "cer-1",
+            "session_id": "s-1",
+            "owner_address": "xA",
+            "sessions": [
+                {
+                    "session_id": "s-1",
+                    "signatures": [
+                        {"key": "start", "signature": "sig-a", "timestamp": 100},
+                        {"key": "share_distribution", "signature": "sig-b", "timestamp": 101},
+                        {"key": "delegation", "signature": "sig-del-1"},
+                    ],
+                },
+                {
+                    "session_id": "s-2",
+                    "signatures": [
+                        {"key": "start", "signature": "sig-d", "timestamp": 102},
+                        {"key": "share_distribution", "signature": "sig-e", "timestamp": 103},
+                        {"key": "delegation", "signature": "sig-del-2"},
+                    ],
+                    **rerun,
+                },
+            ],
+        }
+
+    def setUp(self):
+        cache.delete("vbtc_ceremony_uids:cer-1")
+
+    def test_prepare_shows_each_reruns_vault_uid(self):
+        sessions = self._prepare(self.DELEGATED).json()["sessions"]
+
+        self.assertNotIn("contract_uid", sessions[0])
+        self.assertEqual(sessions[1]["contract_uid"], "uid-2")
+        self.assertIn({"key": "delegation", "message": "DKG-DELEGATE|testnet|uid-2|xCoord"}, sessions[1]["messages"])
+
+    def test_execute_gives_core_each_reruns_vault_uid_when_the_client_sends_only_signatures(self):
+        self._prepare(self.DELEGATED)
+
+        response, execute = self._execute(self._signed_reruns({}))
+
+        self.assertEqual(response.status_code, 200)
+        payload = execute.call_args.args[0]
+        self.assertEqual(payload["DelegationSignature"], "sig-del-1")
+        self.assertNotIn("ContractUid", payload)
+        self.assertEqual(
+            payload["RetrySessions"],
+            [
+                {
+                    "SessionId": "s-2",
+                    "StartSignature": "sig-d",
+                    "StartTimestamp": 102,
+                    "ShareDistributionSignature": "sig-e",
+                    "ShareDistributionTimestamp": 103,
+                    "DelegationSignature": "sig-del-2",
+                    "ContractUid": "uid-2",
+                }
+            ],
+        )
+
+    def test_execute_takes_the_uid_a_client_sends_back(self):
+        response, execute = self._execute(self._signed_reruns({"contract_uid": "uid-2"}))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(execute.call_args.args[0]["RetrySessions"][0]["ContractUid"], "uid-2")
+
+    def test_execute_refuses_a_uid_that_is_not_text(self):
+        response, execute = self._execute(self._signed_reruns({"contract_uid": 7}))
+
+        self.assertEqual(response.status_code, 400)
+        execute.assert_not_called()
+
+    def test_before_the_signed_start_rule_no_uid_is_sent(self):
+        self._prepare(self.PREPARED)
+
+        response, execute = self._execute(self._signed_reruns({}))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("ContractUid", execute.call_args.args[0]["RetrySessions"][0])
 
     def test_execute_refuses_malformed_sessions_before_core(self):
         base = {"ceremony_id": "cer-1", "session_id": "s-1", "owner_address": "xA"}

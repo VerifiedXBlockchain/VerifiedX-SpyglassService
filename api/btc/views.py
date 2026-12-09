@@ -364,6 +364,7 @@ class VbtcV2CeremonyPrepareView(GenericAPIView):
         success = result.get("Success", False)
 
         if success:
+            _remember_rerun_uids(result)
             return Response({
                 "success": True,
                 "ceremony_id": result.get("CeremonyId"),
@@ -424,11 +425,18 @@ class VbtcV2CeremonyExecuteView(GenericAPIView):
         if not isinstance(sessions, list) or not 1 <= len(sessions) <= _MAX_CEREMONY_SESSIONS:
             return _bad_request(f"sessions must be a list of 1 to {_MAX_CEREMONY_SESSIONS} sessions")
 
+        rerun_uids = cache.get(f"{_CEREMONY_UIDS_PREFIX}{request.data['ceremony_id']}") or {}
         signed = []
-        for session in sessions:
+        for index, session in enumerate(sessions):
             fields, error = _ceremony_session_fields(session)
             if error:
                 return _bad_request(error)
+            if index > 0:
+                uid = session.get("contract_uid") or rerun_uids.get(fields["SessionId"])
+                if uid is not None and (not isinstance(uid, str) or not uid):
+                    return _bad_request(f"contract_uid of session {fields['SessionId']} must be text")
+                if uid:
+                    fields["ContractUid"] = uid
             signed.append(fields)
         if signed[0]["SessionId"] != request.data["session_id"]:
             return _bad_request("the first session must be session_id")
@@ -478,8 +486,31 @@ def _ceremony_sessions(result):
     sessions = [{"session_id": result.get("SessionId"), "messages": _ceremony_texts(result)}]
     for retry in result.get("RetrySessions") or []:
         if isinstance(retry, dict):
-            sessions.append({"session_id": retry.get("SessionId"), "messages": _ceremony_texts(retry)})
+            session = {"session_id": retry.get("SessionId"), "messages": _ceremony_texts(retry)}
+            if isinstance(retry.get("ContractUid"), str) and retry["ContractUid"]:
+                session["contract_uid"] = retry["ContractUid"]
+            sessions.append(session)
     return sessions
+
+
+# Each rerun runs under its own vault UID, which Core hands out at prepare and needs back at execute beside the owner's
+# delegation for that UID. Spyglass keeps them for as long as Core keeps the ceremony's coordinator key (an hour), so
+# clients that only return signatures still work; a client that sends `contract_uid` back is taken at its word.
+_CEREMONY_UIDS_PREFIX = "vbtc_ceremony_uids:"
+_CEREMONY_UIDS_TTL = 60 * 60
+
+
+def _remember_rerun_uids(result):
+    uids = {
+        retry["SessionId"]: retry["ContractUid"]
+        for retry in result.get("RetrySessions") or []
+        if isinstance(retry, dict)
+        and isinstance(retry.get("SessionId"), str)
+        and isinstance(retry.get("ContractUid"), str)
+        and retry["ContractUid"]
+    }
+    if uids and result.get("CeremonyId"):
+        cache.set(f"{_CEREMONY_UIDS_PREFIX}{result['CeremonyId']}", uids, _CEREMONY_UIDS_TTL)
 
 
 def _ceremony_session_fields(session):
