@@ -1,5 +1,6 @@
 import logging
 import math
+import re
 import time
 import requests
 from decimal import Decimal
@@ -373,6 +374,7 @@ class VbtcV2CeremonyPrepareView(GenericAPIView):
                     "share_distribution_message": result.get("ShareDistributionMessage"),
                     "share_distribution_timestamp": result.get("ShareDistributionTimestamp"),
                 },
+                "sessions": _ceremony_sessions(result),
                 "validator_count": result.get("ValidatorCount"),
                 "threshold": result.get("Threshold"),
             })
@@ -390,6 +392,9 @@ class VbtcV2CeremonyPrepareView(GenericAPIView):
 class VbtcV2CeremonyExecuteView(GenericAPIView):
 
     def post(self, request, *args, **kwargs):
+        if request.data.get("sessions") is not None:
+            return self._post_sessions(request)
+
         err = _require_fields(request.data, [
             "ceremony_id", "session_id", "owner_address",
             "start_signature", "start_timestamp",
@@ -408,6 +413,99 @@ class VbtcV2CeremonyExecuteView(GenericAPIView):
             "ShareDistributionTimestamp": request.data["share_distribution_timestamp"],
         }
         return _vbtc_v2_proxy(execute_vbtc_v2_ceremony, payload, "Ceremony execution failed")
+
+    def _post_sessions(self, request):
+        """Every text of every session signed, as `sessions` from the prepare response came back with signatures.
+        The first session is the ceremony's own run, the others its reruns, in the order prepare gave them."""
+        err = _require_fields(request.data, ["ceremony_id", "session_id", "owner_address"])
+        if err:
+            return err
+        sessions = request.data["sessions"]
+        if not isinstance(sessions, list) or not 1 <= len(sessions) <= _MAX_CEREMONY_SESSIONS:
+            return _bad_request(f"sessions must be a list of 1 to {_MAX_CEREMONY_SESSIONS} sessions")
+
+        signed = []
+        for session in sessions:
+            fields, error = _ceremony_session_fields(session)
+            if error:
+                return _bad_request(error)
+            signed.append(fields)
+        if signed[0]["SessionId"] != request.data["session_id"]:
+            return _bad_request("the first session must be session_id")
+        if len({fields["SessionId"] for fields in signed}) != len(signed):
+            return _bad_request("each session may appear once")
+
+        payload = {
+            "CeremonyId": request.data["ceremony_id"],
+            "OwnerAddress": request.data["owner_address"],
+            **signed[0],
+        }
+        if len(signed) > 1:
+            payload["RetrySessions"] = signed[1:]
+        return _vbtc_v2_proxy(execute_vbtc_v2_ceremony, payload, "Ceremony execution failed")
+
+
+# A ceremony session's texts to sign, as Core names them: `<Name>Message`, with `<Name>Timestamp` beside it when the
+# text carries a time, and the owner's signature going back as `<Name>Signature` (and the time as `<Name>Timestamp`).
+# Clients get each text under the snake_case of <Name> ("start", "share_distribution"), sign every one in the order
+# given and return the signatures under the same key, so a text Core adds reaches them with no change here or there.
+_CEREMONY_TEXT_FIELD = re.compile(r"^([A-Z][A-Za-z0-9]*)Message$")
+_CEREMONY_TEXT_KEY = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
+_MAX_CEREMONY_SESSIONS = 8
+_MAX_CEREMONY_TEXTS = 8
+
+
+def _bad_request(message):
+    return Response({"success": False, "message": message}, status=400)
+
+
+def _ceremony_texts(session):
+    texts = []
+    for field, value in session.items():
+        match = _CEREMONY_TEXT_FIELD.match(field)
+        if not match or not isinstance(value, str):
+            continue
+        name = match.group(1)
+        text = {"key": re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower(), "message": value}
+        if isinstance(session.get(f"{name}Timestamp"), int):
+            text["timestamp"] = session[f"{name}Timestamp"]
+        texts.append(text)
+    return texts
+
+
+def _ceremony_sessions(result):
+    """The ceremony's own session, then each rerun session, with every text the owner signs."""
+    sessions = [{"session_id": result.get("SessionId"), "messages": _ceremony_texts(result)}]
+    for retry in result.get("RetrySessions") or []:
+        if isinstance(retry, dict):
+            sessions.append({"session_id": retry.get("SessionId"), "messages": _ceremony_texts(retry)})
+    return sessions
+
+
+def _ceremony_session_fields(session):
+    """One signed session as Core's field names, or an error."""
+    if not isinstance(session, dict) or not isinstance(session.get("session_id"), str) or not session["session_id"]:
+        return None, "each session needs a session_id"
+    signatures = session.get("signatures")
+    if not isinstance(signatures, list) or not 1 <= len(signatures) <= _MAX_CEREMONY_TEXTS:
+        return None, f"each session needs 1 to {_MAX_CEREMONY_TEXTS} signatures"
+    fields = {"SessionId": session["session_id"]}
+    for signature in signatures:
+        key = signature.get("key") if isinstance(signature, dict) else None
+        if not isinstance(key, str) or not _CEREMONY_TEXT_KEY.match(key):
+            return None, "each signature needs a key from the prepare response"
+        if not isinstance(signature.get("signature"), str) or not signature["signature"]:
+            return None, f"signature {key} is empty"
+        name = "".join(part.capitalize() for part in key.split("_"))
+        if f"{name}Signature" in fields:
+            return None, f"signature {key} appears twice in one session"
+        fields[f"{name}Signature"] = signature["signature"]
+        timestamp = signature.get("timestamp")
+        if timestamp is not None:
+            if not isinstance(timestamp, int) or isinstance(timestamp, bool):
+                return None, f"timestamp of {key} must be an integer"
+            fields[f"{name}Timestamp"] = timestamp
+    return fields, None
 
 
 class VbtcV2CeremonyStatusView(GenericAPIView):
