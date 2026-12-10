@@ -1406,12 +1406,12 @@ def process_adnr(tx):
             except Address.DoesNotExist:
                 pass
 
-            try:
-                address = Address.objects.get(address=tx.to_address)
-                address.adnr = adnr
-                address.save()
-            except Address.DoesNotExist:
-                pass
+            # The block worker indexes a transaction before it creates the
+            # address rows for it, so a recipient seen for the first time has
+            # no row yet: create it here, or the name would resolve to nobody.
+            address, _ = Address.objects.get_or_create(address=tx.to_address)
+            address.adnr = adnr
+            address.save()
 
         except Adnr.DoesNotExist:
             print(f"ADNR not found with domain {domain}")
