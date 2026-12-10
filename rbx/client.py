@@ -13,7 +13,7 @@ from django.conf import settings
 from django.utils import timezone
 
 from project.utils.url import join_url
-from rbx.exceptions import RBXException, UnsafeAssetFileName
+from rbx.exceptions import RBXException, UnsafeAssetFileName, UnsafeContractUid
 from rbx.models import Nft
 from shop.models import Bid
 import logging
@@ -273,6 +273,14 @@ def is_safe_asset_file_name(file_name: str) -> bool:
     return not file_name.endswith((" ", "."))
 
 
+PLACEHOLDER_CONTRACT_UID = "00000000-0000-0000-0000-000000000000"
+
+
+def is_new_mint_contract_uid(contract_uid) -> bool:
+    """True when a mint leaves the UID to the node: absent, empty or the placeholder."""
+    return contract_uid in (None, "", PLACEHOLDER_CONTRACT_UID)
+
+
 def _asset_file_names(payload: dict) -> List[str]:
     """Every asset name nft_data forwards to GetSCMintDeployData."""
     names = []
@@ -292,11 +300,16 @@ def _asset_file_names(payload: dict) -> List[str]:
 def nft_data(payload: dict, *args) -> Optional[dict]:
     """Mint deploy data for the wallet's contract.
 
-    Raises UnsafeAssetFileName before any upload when an asset name would
-    mint but later fail beacon uploads and shop thumbnails.
+    Raises UnsafeContractUid before any upload when the payload names its own
+    contract UID (the node would use it as a folder name unchecked), and
+    UnsafeAssetFileName when an asset name would mint but later fail beacon
+    uploads and shop thumbnails.
     """
     logger = logging.getLogger(__name__)
     url = join_url(SHOP_BASE_URL, f"txapi/txv1/GetSCMintDeployData/")
+
+    if not is_new_mint_contract_uid(payload.get("SmartContractUID")):
+        raise UnsafeContractUid(payload.get("SmartContractUID"))
 
     for file_name in _asset_file_names(payload):
         if not is_safe_asset_file_name(file_name):
