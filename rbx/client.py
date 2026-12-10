@@ -308,8 +308,10 @@ def nft_data(payload: dict, *args) -> Optional[dict]:
     logger = logging.getLogger(__name__)
     url = join_url(SHOP_BASE_URL, f"txapi/txv1/GetSCMintDeployData/")
 
-    if not is_new_mint_contract_uid(payload.get("SmartContractUID")):
-        raise UnsafeContractUid(payload.get("SmartContractUID"))
+    for key, value in payload.items():
+        # The node reads JSON keys without regard to case.
+        if key.lower() == "smartcontractuid" and not is_new_mint_contract_uid(value):
+            raise UnsafeContractUid(value)
 
     for file_name in _asset_file_names(payload):
         if not is_safe_asset_file_name(file_name):
