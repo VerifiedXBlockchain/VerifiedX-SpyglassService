@@ -3,6 +3,7 @@ from unittest import mock
 import requests
 
 from django.test import TestCase, override_settings
+from django.core.cache import cache
 
 from rbx.models import VbtcV2Token
 from rbx.tests import make_token
@@ -504,3 +505,288 @@ class VbtcV2NodeMessageTests(TestCase):
             response.json(),
             {"success": False, "message": "Not enough validators", "node_message": "Not enough validators"},
         )
+
+
+class VbtcV2CeremonySessionsTests(TestCase):
+    """Prepare hands clients every text of every session; execute takes the signatures back by key, so a text Core
+    adds (here `StartBodyMessage`) reaches Core with no change to Spyglass or the clients."""
+
+    PREPARED = {
+        "Success": True,
+        "Message": "Sign both LeaderAuthMessages ...",
+        "CeremonyId": "cer-1",
+        "SessionId": "s-1",
+        "OwnerAddress": "xA",
+        "ValidatorCount": 5,
+        "Threshold": 51,
+        "StartMessage": "s-1.xA.100",
+        "StartTimestamp": 100,
+        "ShareDistributionMessage": "s-1.xA.101",
+        "ShareDistributionTimestamp": 101,
+        "StartBodyMessage": "body-of-s-1",
+        "RetrySessions": [
+            {
+                "SessionId": "s-2",
+                "StartMessage": "s-2.xA.102",
+                "StartTimestamp": 102,
+                "ShareDistributionMessage": "s-2.xA.103",
+                "ShareDistributionTimestamp": 103,
+                "StartBodyMessage": "body-of-s-2",
+            }
+        ],
+    }
+
+    def _prepare(self, prepared):
+        with mock.patch("api.btc.views.prepare_vbtc_v2_ceremony", return_value=prepared):
+            return self.client.post(
+                "/api/btc/vbtc-v2/ceremony/prepare/", {"owner_address": "xA"}, content_type="application/json"
+            )
+
+    def _execute(self, body):
+        with mock.patch(
+            "api.btc.views.execute_vbtc_v2_ceremony", return_value={"Success": True, "CeremonyId": "cer-1"}
+        ) as execute:
+            response = self.client.post("/api/btc/vbtc-v2/ceremony/execute/", body, content_type="application/json")
+        return response, execute
+
+    def test_prepare_lists_every_text_of_every_session_in_order(self):
+        response = self._prepare(self.PREPARED)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["sessions"],
+            [
+                {
+                    "session_id": "s-1",
+                    "messages": [
+                        {"key": "start", "message": "s-1.xA.100", "timestamp": 100},
+                        {"key": "share_distribution", "message": "s-1.xA.101", "timestamp": 101},
+                        {"key": "start_body", "message": "body-of-s-1"},
+                    ],
+                },
+                {
+                    "session_id": "s-2",
+                    "messages": [
+                        {"key": "start", "message": "s-2.xA.102", "timestamp": 102},
+                        {"key": "share_distribution", "message": "s-2.xA.103", "timestamp": 103},
+                        {"key": "start_body", "message": "body-of-s-2"},
+                    ],
+                },
+            ],
+        )
+
+    def test_prepare_keeps_the_fields_older_clients_read(self):
+        response = self._prepare(self.PREPARED)
+
+        self.assertEqual(
+            response.json()["messages_to_sign"],
+            {
+                "start_message": "s-1.xA.100",
+                "start_timestamp": 100,
+                "share_distribution_message": "s-1.xA.101",
+                "share_distribution_timestamp": 101,
+            },
+        )
+
+    def test_today_core_gives_two_texts_and_no_reruns(self):
+        prepared = {k: v for k, v in self.PREPARED.items() if k not in ("StartBodyMessage", "RetrySessions")}
+
+        sessions = self._prepare(prepared).json()["sessions"]
+
+        self.assertEqual([m["key"] for m in sessions[0]["messages"]], ["start", "share_distribution"])
+        self.assertEqual(len(sessions), 1)
+
+    def test_execute_passes_every_signature_to_core_by_name(self):
+        response, execute = self._execute(
+            {
+                "ceremony_id": "cer-1",
+                "session_id": "s-1",
+                "owner_address": "xA",
+                "sessions": [
+                    {
+                        "session_id": "s-1",
+                        "signatures": [
+                            {"key": "start", "signature": "sig-a", "timestamp": 100},
+                            {"key": "share_distribution", "signature": "sig-b", "timestamp": 101},
+                            {"key": "start_body", "signature": "sig-c"},
+                        ],
+                    },
+                    {
+                        "session_id": "s-2",
+                        "signatures": [
+                            {"key": "start", "signature": "sig-d", "timestamp": 102},
+                            {"key": "share_distribution", "signature": "sig-e", "timestamp": 103},
+                            {"key": "start_body", "signature": "sig-f"},
+                        ],
+                    },
+                ],
+            }
+        )
+
+        self.assertEqual(response.status_code, 200)
+        execute.assert_called_once_with(
+            {
+                "CeremonyId": "cer-1",
+                "OwnerAddress": "xA",
+                "SessionId": "s-1",
+                "StartSignature": "sig-a",
+                "StartTimestamp": 100,
+                "ShareDistributionSignature": "sig-b",
+                "ShareDistributionTimestamp": 101,
+                "StartBodySignature": "sig-c",
+                "RetrySessions": [
+                    {
+                        "SessionId": "s-2",
+                        "StartSignature": "sig-d",
+                        "StartTimestamp": 102,
+                        "ShareDistributionSignature": "sig-e",
+                        "ShareDistributionTimestamp": 103,
+                        "StartBodySignature": "sig-f",
+                    }
+                ],
+            }
+        )
+
+    def test_execute_without_sessions_is_unchanged(self):
+        response, execute = self._execute(
+            {
+                "ceremony_id": "cer-1",
+                "session_id": "s-1",
+                "owner_address": "xA",
+                "start_signature": "sig-a",
+                "start_timestamp": 100,
+                "share_distribution_signature": "sig-b",
+                "share_distribution_timestamp": 101,
+            }
+        )
+
+        self.assertEqual(response.status_code, 200)
+        execute.assert_called_once_with(
+            {
+                "CeremonyId": "cer-1",
+                "SessionId": "s-1",
+                "OwnerAddress": "xA",
+                "StartSignature": "sig-a",
+                "StartTimestamp": 100,
+                "ShareDistributionSignature": "sig-b",
+                "ShareDistributionTimestamp": 101,
+            }
+        )
+
+    DELEGATED = {
+        **{k: v for k, v in PREPARED.items() if k not in ("StartBodyMessage", "RetrySessions")},
+        "DelegationMessage": "DKG-DELEGATE|testnet|cer-1|xCoord",
+        "RetrySessions": [
+            {
+                "SessionId": "s-2",
+                "StartMessage": "s-2.xA.102",
+                "StartTimestamp": 102,
+                "ShareDistributionMessage": "s-2.xA.103",
+                "ShareDistributionTimestamp": 103,
+                "ContractUid": "uid-2",
+                "DelegationMessage": "DKG-DELEGATE|testnet|uid-2|xCoord",
+            }
+        ],
+    }
+
+    def _signed_reruns(self, rerun):
+        return {
+            "ceremony_id": "cer-1",
+            "session_id": "s-1",
+            "owner_address": "xA",
+            "sessions": [
+                {
+                    "session_id": "s-1",
+                    "signatures": [
+                        {"key": "start", "signature": "sig-a", "timestamp": 100},
+                        {"key": "share_distribution", "signature": "sig-b", "timestamp": 101},
+                        {"key": "delegation", "signature": "sig-del-1"},
+                    ],
+                },
+                {
+                    "session_id": "s-2",
+                    "signatures": [
+                        {"key": "start", "signature": "sig-d", "timestamp": 102},
+                        {"key": "share_distribution", "signature": "sig-e", "timestamp": 103},
+                        {"key": "delegation", "signature": "sig-del-2"},
+                    ],
+                    **rerun,
+                },
+            ],
+        }
+
+    def setUp(self):
+        cache.delete("vbtc_ceremony_uids:cer-1")
+
+    def test_prepare_shows_each_reruns_vault_uid(self):
+        sessions = self._prepare(self.DELEGATED).json()["sessions"]
+
+        self.assertNotIn("contract_uid", sessions[0])
+        self.assertEqual(sessions[1]["contract_uid"], "uid-2")
+        self.assertIn({"key": "delegation", "message": "DKG-DELEGATE|testnet|uid-2|xCoord"}, sessions[1]["messages"])
+
+    def test_execute_gives_core_each_reruns_vault_uid_when_the_client_sends_only_signatures(self):
+        self._prepare(self.DELEGATED)
+
+        response, execute = self._execute(self._signed_reruns({}))
+
+        self.assertEqual(response.status_code, 200)
+        payload = execute.call_args.args[0]
+        self.assertEqual(payload["DelegationSignature"], "sig-del-1")
+        self.assertNotIn("ContractUid", payload)
+        self.assertEqual(
+            payload["RetrySessions"],
+            [
+                {
+                    "SessionId": "s-2",
+                    "StartSignature": "sig-d",
+                    "StartTimestamp": 102,
+                    "ShareDistributionSignature": "sig-e",
+                    "ShareDistributionTimestamp": 103,
+                    "DelegationSignature": "sig-del-2",
+                    "ContractUid": "uid-2",
+                }
+            ],
+        )
+
+    def test_execute_takes_the_uid_a_client_sends_back(self):
+        response, execute = self._execute(self._signed_reruns({"contract_uid": "uid-2"}))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(execute.call_args.args[0]["RetrySessions"][0]["ContractUid"], "uid-2")
+
+    def test_execute_refuses_a_uid_that_is_not_text(self):
+        response, execute = self._execute(self._signed_reruns({"contract_uid": 7}))
+
+        self.assertEqual(response.status_code, 400)
+        execute.assert_not_called()
+
+    def test_before_the_signed_start_rule_no_uid_is_sent(self):
+        self._prepare(self.PREPARED)
+
+        response, execute = self._execute(self._signed_reruns({}))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("ContractUid", execute.call_args.args[0]["RetrySessions"][0])
+
+    def test_execute_refuses_malformed_sessions_before_core(self):
+        base = {"ceremony_id": "cer-1", "session_id": "s-1", "owner_address": "xA"}
+        good = {"key": "start", "signature": "sig-a", "timestamp": 100}
+        cases = {
+            "not a list": {"sessions": "s-1"},
+            "empty": {"sessions": []},
+            "first is not session_id": {"sessions": [{"session_id": "s-2", "signatures": [good]}]},
+            "repeated session": {
+                "sessions": [{"session_id": "s-1", "signatures": [good]}, {"session_id": "s-1", "signatures": [good]}]
+            },
+            "no signatures": {"sessions": [{"session_id": "s-1", "signatures": []}]},
+            "bad key": {"sessions": [{"session_id": "s-1", "signatures": [{**good, "key": "Start"}]}]},
+            "empty signature": {"sessions": [{"session_id": "s-1", "signatures": [{**good, "signature": ""}]}]},
+            "text timestamp": {"sessions": [{"session_id": "s-1", "signatures": [{**good, "timestamp": "100"}]}]},
+            "key twice": {"sessions": [{"session_id": "s-1", "signatures": [good, good]}]},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name):
+                response, execute = self._execute({**base, **extra})
+                self.assertEqual(response.status_code, 400)
+                execute.assert_not_called()
