@@ -151,9 +151,18 @@ class MintContractUidTests(AssetFileNameValidationTests):
     def test_a_named_uid_is_refused_before_any_upload(self):
         payload = self._payload()
         payload["SmartContractAsset"]["Location"] = "https://example.com/ak.txt"
-        for uid in ("../../../../../home/ubuntu/.ssh", "../../../../tmp", "abc123:1796590203"):
-            payload["SmartContractUID"] = uid
-            with self.subTest(uid=uid), \
+        cases = [
+            ("SmartContractUID", "../../../../../home/ubuntu/.ssh"),
+            ("SmartContractUID", "../../../../tmp"),
+            ("SmartContractUID", "abc123:1796590203"),
+            ("smartcontractuid", "../../../../../home/ubuntu/.ssh"),
+            ("SMARTCONTRACTUID", "../../../../tmp"),
+        ]
+        for key, uid in cases:
+            payload = self._payload()
+            payload["SmartContractAsset"]["Location"] = "https://example.com/ak.txt"
+            payload[key] = uid
+            with self.subTest(key=key, uid=uid), \
                     patch.object(client._http, "post") as post, \
                     patch.object(client, "scp_up_url") as scp, \
                     self.assertLogs("api.raw.views", level="WARNING"):
