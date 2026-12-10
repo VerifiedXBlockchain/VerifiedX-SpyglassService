@@ -1,3 +1,4 @@
+import logging
 import requests
 from rest_framework.generics import GenericAPIView
 from rest_framework.parsers import JSONParser
@@ -11,7 +12,7 @@ from api.raw.parsers import JSON_TEXT, TextKeepingJSONParser
 from api.raw.serializers import RawTransactionSerializer
 from rbx.raw_json import member_spans
 from project.utils.safe_fetch import FetchFailed, UnsafeUrl
-from rbx.exceptions import RBXException, UnsafeAssetFileName
+from rbx.exceptions import RBXException, UnsafeAssetFileName, UnsafeContractUid
 from shop.tasks import remote_nft_media_to_urls
 
 
@@ -138,6 +139,11 @@ class SmartContractDataView(GenericAPIView):
 
         try:
             data = client.nft_data(payload=request.data)
+        except UnsafeContractUid as e:
+            logging.getLogger(__name__).warning(
+                "Refused mint naming its own SmartContractUID %r", e.contract_uid
+            )
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except UnsafeAssetFileName as e:
             return Response(
                 {"error": str(e), "file_name": e.file_name},
