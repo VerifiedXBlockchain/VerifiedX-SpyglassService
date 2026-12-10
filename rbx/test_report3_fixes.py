@@ -138,3 +138,39 @@ class AssetFileNameValidationTests(TestCase):
             response = self._post(self._payload())
         self.assertEqual(response.status_code, 200)
         self.assertIn("txapi/txv1/GetSCMintDeployData", post.call_args.args[0])
+
+
+class MintContractUidTests(AssetFileNameValidationTests):
+    """A mint must leave its contract UID to the node.
+
+    The node names the asset folder after a caller's SmartContractUID without
+    checking it; spyglass-2 was entered on 2026-12-06 with a UID that walked
+    the asset copy into /home/ubuntu/.ssh.
+    """
+
+    def test_a_named_uid_is_refused_before_any_upload(self):
+        payload = self._payload()
+        payload["SmartContractAsset"]["Location"] = "https://example.com/ak.txt"
+        for uid in ("../../../../../home/ubuntu/.ssh", "../../../../tmp", "abc123:1796590203"):
+            payload["SmartContractUID"] = uid
+            with self.subTest(uid=uid), \
+                    patch.object(client._http, "post") as post, \
+                    patch.object(client, "scp_up_url") as scp, \
+                    self.assertLogs("api.raw.views", level="WARNING"):
+                response = self._post(payload)
+            self.assertEqual(response.status_code, 400)
+            post.assert_not_called()
+            scp.assert_not_called()
+
+    def test_absent_empty_or_placeholder_uid_reaches_the_node(self):
+        for i, uid in enumerate((None, "", client.PLACEHOLDER_CONTRACT_UID)):
+            node_response = MagicMock(status_code=200, text="[]")
+            node_response.json.return_value = [{"ContractUID": f"sc:new{i}"}]
+            payload = self._payload()
+            if uid is not None:
+                payload["SmartContractUID"] = uid
+            with self.subTest(uid=uid), \
+                    patch.object(client._http, "post", return_value=node_response) as post:
+                response = self._post(payload)
+            self.assertEqual(response.status_code, 200)
+            post.assert_called_once()
