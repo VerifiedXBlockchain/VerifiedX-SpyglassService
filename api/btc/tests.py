@@ -769,6 +769,25 @@ class VbtcV2CeremonySessionsTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("ContractUid", execute.call_args.args[0]["RetrySessions"][0])
 
+    def test_execute_takes_the_32_sessions_of_a_delegated_ceremony(self):
+        def session(i):
+            return {"session_id": f"s-{i}", "signatures": [{"key": "start", "signature": f"sig-{i}", "timestamp": 100 + i}]}
+
+        response, execute = self._execute(
+            {"ceremony_id": "cer-1", "session_id": "s-1", "owner_address": "xA", "sessions": [session(i) for i in range(1, 33)]}
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(execute.call_args.args[0]["RetrySessions"]), 31)
+
+    def test_execute_refuses_more_sessions_than_any_node_offers(self):
+        sessions = [{"session_id": f"s-{i}", "signatures": [{"key": "start", "signature": "sig"}]} for i in range(1, 66)]
+
+        response, execute = self._execute({"ceremony_id": "cer-1", "session_id": "s-1", "owner_address": "xA", "sessions": sessions})
+
+        self.assertEqual(response.status_code, 400)
+        execute.assert_not_called()
+
     def test_execute_refuses_malformed_sessions_before_core(self):
         base = {"ceremony_id": "cer-1", "session_id": "s-1", "owner_address": "xA"}
         good = {"key": "start", "signature": "sig-a", "timestamp": 100}

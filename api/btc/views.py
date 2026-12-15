@@ -459,7 +459,9 @@ class VbtcV2CeremonyExecuteView(GenericAPIView):
 # given and return the signatures under the same key, so a text Core adds reaches them with no change here or there.
 _CEREMONY_TEXT_FIELD = re.compile(r"^([A-Z][A-Za-z0-9]*)Message$")
 _CEREMONY_TEXT_KEY = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
-_MAX_CEREMONY_SESSIONS = 8
+# A delegated ceremony is offered 32 sessions (Core FrostMPCService.MaxDelegatedDkgAttempts, 044e4ef6), one signed by the
+# owner alone 6; twice the larger, room to grow, still bounded.
+_MAX_CEREMONY_SESSIONS = 64
 _MAX_CEREMONY_TEXTS = 8
 
 
