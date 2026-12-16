@@ -51,13 +51,11 @@ def diff_states(before, after):
     return {"appear": appear, "disappear": disappear, "owner": owner, "linked": linked}
 
 
-def lock_names(mode="EXCLUSIVE"):
-    """The rebuild's lock (rbx.tasks.sync_adnrs): Address then names. SHARE
-    keeps writers (block sync) out and lets other readers in."""
-    assert mode in ("EXCLUSIVE", "SHARE")
+def lock_names():
+    """The rebuild's lock (rbx.tasks.sync_adnrs): Address then names."""
     with connection.cursor() as cursor:
         cursor.execute(
-            f'LOCK TABLE "{Address._meta.db_table}", "{Adnr._meta.db_table}" IN {mode} MODE'
+            f'LOCK TABLE "{Address._meta.db_table}", "{Adnr._meta.db_table}" IN EXCLUSIVE MODE'
         )
 
 
@@ -81,10 +79,16 @@ def rebuild(dry_run, before_hook=None):
 
 def snapshot():
     """Every name and every Address.adnr link, as JSON-ready data, enough to
-    put both back with restore(). Both are read in one transaction with
-    writers locked out, so a block synced meanwhile cannot fall between them."""
+    put both back with restore(). Both are read from one REPEATABLE READ
+    transaction, so a block synced meanwhile cannot fall between them; it
+    takes no table lock, so it cannot deadlock with block sync (which writes
+    Address and Adnr in either order). Inside a transaction already (the
+    rebuild, which holds both tables) it reads there."""
+    if connection.in_atomic_block:
+        return _snapshot()
     with transaction.atomic():
-        lock_names("SHARE")
+        with connection.cursor() as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         return _snapshot()
 
 
