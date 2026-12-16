@@ -1357,6 +1357,14 @@ def vfx_name_of(address):
     return Adnr.objects.filter(is_btc=False, address=address).order_by("pk").first()
 
 
+def vfx_name_taken(domain):
+    """Whether Core's SaveAdnr finds [domain] taken. Core stores names in
+    lower case and compares the new name as given, so a name with a capital
+    letter never matches. The mainnet node holds the names from before
+    V4Height under ".vfx" as well, as this table does."""
+    return domain == domain.lower() and Adnr.objects.filter(is_btc=False, domain__iexact=domain).exists()
+
+
 def link_vfx_name(address, adnr):
     """Make [address] the one Address row linked to [adnr], creating the row
     when the explorer has not seen the address yet: sync_block indexes a
@@ -1394,13 +1402,13 @@ def process_adnr(tx):
         if is_btc and "BTCAddress" in parsed:
             btc_address = parsed["BTCAddress"]
 
-        if not is_btc and vfx_name_of(address) is not None:
-            # Core's Adnr.SaveAdnr stores nothing when the sender already holds
-            # a name (validation refuses it, but a transaction on Core's
-            # BadADNRTxList skips validation). Its "name taken" check is not
-            # mirrored: a name from before V4Height is "label.rbx" on the node
-            # and "label.vfx" here, and the node let "label.vfx" be taken again.
-            print(f"ADNR create {tx.hash} skipped: {address} already holds a name")
+        if not is_btc and (vfx_name_taken(domain) or vfx_name_of(address) is not None):
+            # Core's Adnr.SaveAdnr stores nothing when the name is taken or the
+            # sender already holds one. Validation refuses both, but a create
+            # in a block that passed anyway is ignored by the node: on mainnet
+            # "t", "airdrop", "bitcoin", "marketplace" and "pizza" were each
+            # registered a second time, and the node kept the first owner.
+            print(f"ADNR create {tx.hash} skipped: {domain} is taken or {address} already holds a name")
             return
 
         adnr = Adnr.objects.create(

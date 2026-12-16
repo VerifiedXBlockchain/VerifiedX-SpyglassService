@@ -63,6 +63,19 @@ class VfxNameTransferTests(TestCase):
         self.assertEqual(list(Adnr.objects.values_list("domain", "address")), [("alice.vfx", OWNER)])
         self.assertEqual(linked(OWNER), "alice.vfx")
 
+    def test_a_create_of_a_taken_name_stores_nothing_and_the_creator_can_still_receive_one(self):
+        # Mainnet 620,016: a second "t" was ignored by the node, and its sender
+        # took a name by transfer at 620,118.
+        create(2, "c2", OTHER, "alice")
+        self.assertEqual(list(Adnr.objects.values_list("domain", "address")), [("alice.vfx", OWNER)])
+        transfer(3, "t1", OWNER, OTHER, "alice.vfx")
+        self.assertEqual(linked(OTHER), "alice.vfx")
+
+    def test_a_create_spelled_with_capitals_is_not_taken_as_core_compares_it(self):
+        # Core lowercases the stored names but compares the new one as given.
+        create(2, "c2", OTHER, "Alice")
+        self.assertEqual(Adnr.objects.filter(domain__iexact="alice.vfx").count(), 2)
+
     def test_a_transfer_to_an_address_never_seen_creates_and_links_its_row(self):
         # sync_block indexes the transaction before it writes the balance
         # rows, so the recipient has no Address row yet.
