@@ -51,11 +51,13 @@ def diff_states(before, after):
     return {"appear": appear, "disappear": disappear, "owner": owner, "linked": linked}
 
 
-def lock_names():
-    """The rebuild's lock (rbx.tasks.sync_adnrs): Address then names."""
+def lock_names(mode="EXCLUSIVE"):
+    """The rebuild's lock (rbx.tasks.sync_adnrs): Address then names. SHARE
+    keeps writers (block sync) out and lets other readers in."""
+    assert mode in ("EXCLUSIVE", "SHARE")
     with connection.cursor() as cursor:
         cursor.execute(
-            f'LOCK TABLE "{Address._meta.db_table}", "{Adnr._meta.db_table}" IN EXCLUSIVE MODE'
+            f'LOCK TABLE "{Address._meta.db_table}", "{Adnr._meta.db_table}" IN {mode} MODE'
         )
 
 
@@ -79,7 +81,14 @@ def rebuild(dry_run, before_hook=None):
 
 def snapshot():
     """Every name and every Address.adnr link, as JSON-ready data, enough to
-    put both back with restore()."""
+    put both back with restore(). Both are read in one transaction with
+    writers locked out, so a block synced meanwhile cannot fall between them."""
+    with transaction.atomic():
+        lock_names("SHARE")
+        return _snapshot()
+
+
+def _snapshot():
     names = []
     for name in Adnr.objects.prefetch_related("transfer_transactions").order_by("pk"):
         names.append(

@@ -108,6 +108,24 @@ class NameRepairRunTests(TestCase):
         self.assertEqual(Adnr.objects.count(), 1)
 
 
+    def test_a_preview_cannot_be_combined_with_a_mode_that_changes_names(self):
+        from unittest.mock import patch
+
+        for args in (("--dry-run", "--async"), ("--dry-run", "--restore", "-"), ("--snapshot", "--restore", "-")):
+            with self.subTest(args=args), patch("rbx.tasks.sync_adnrs.apply_async") as queued:
+                with self.assertRaises(CommandError):
+                    run(*args)
+                queued.assert_not_called()
+        self.assertIsNone(Address.objects.get(address=FRESH).adnr)
+
+    def test_a_snapshot_is_read_with_writers_locked_out(self):
+        from unittest.mock import patch
+
+        with patch("rbx.name_repair.lock_names", wraps=name_repair.lock_names) as lock:
+            run("--snapshot")
+        lock.assert_called_once_with("SHARE")
+
+
 class CompareWithNodeTests(TestCase):
     def setUp(self):
         index_history()
