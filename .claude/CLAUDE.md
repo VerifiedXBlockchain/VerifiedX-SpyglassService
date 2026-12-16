@@ -151,3 +151,19 @@ Storing each transaction's index inside its block at sync would remove the cases
 **Mainnet specifics.** `VBTC_NETWORK` defaults to the mainnet height table whenever `ENVIRONMENT` is not `testnet` (`project/settings/rbx.py`), so mainnet needs no new env var. The escrow gate on mainnet is block 7,296,200 and the multi-transfer gate 7,281,000. The mainnet backfill ran on 2026-09-28 and, once the three settlement rows were removed, left every balance as it was. A deploy that changes how rows are derived needs the backfill again; one that does not, such as the fix to the backfill itself, needs none.
 
 **Testnet specifics.** Testnet restarted from genesis on 2026-10-22 on a Core build that escrows from height 1, records the Bitcoin attestation from block 400 and freezes legacy vaults from 401; `rbx/vbtc_gates.py` follows those heights. The old chain's escrow height (`VBTC_WITHDRAWAL_ESCROW_HEIGHT=927986`) was removed from the testnet Porter app env on 2026-10-23: while it was set, every request on the reset chain counted as unescrowed, so a watched withdrawal was taken off the owner and held back from its requester a second time (VerifiedX-Issues#354). Do not pin it again. To remove an app env variable use `porter env unset --app <app> -v <NAME>`; `porter app update -f` merges the env and keeps a key the file leaves out.
+
+---
+
+## Names (ADNR): rebuild and repair
+
+`process_adnr` (`rbx/tasks.py`) follows Core's `StateData`: a create gives the name to its sender, a transfer moves the sender's name to the recipient and a delete removes the sender's name, whatever the `Name` field says. The owner's `Address` row is linked to a VFX name (`Address.adnr`, what `/api/addresses/adnr/<domain>/` and the SDK's `lookupDomain` read) and is created when the explorer has not seen the address yet. BTC names are never linked.
+
+`sync_adnrs` rebuilds every name and link from the stored ADDRESS transactions in the node's order, in one transaction under a lock on `Address` and `Adnr` (block sync waits for it; reads do not):
+
+1. Deploy and wait for quiescence, as for the vBTC backfill.
+2. Snapshot, kept beside the run log: `porter app run rbx-explorer-<network> --wait -- python manage.py sync_adnrs --snapshot > adnr-snapshot-<network>.json` (through the pty wrapper above).
+3. Preview: `sync_adnrs --dry-run`. It runs the rebuild, prints each name that would appear, disappear, change owner or change linked rows with the counts, rolls everything back, then resolves every name on the indexer node (`api/V2/ResolveAdnr`, `api/V2/ResolveAddressAdnr`) and prints `NODE-DISAGREES` lines. It exits non-zero when the node did not answer every lookup.
+4. Run: `sync_adnrs`. It prints the state it replaced (`SNAPSHOT-BEFORE`), the same report and the node check. A second `--dry-run` must report no change.
+5. To put a snapshot back: `sync_adnrs --restore <file>` (or `-` for stdin).
+
+A name registered before V4Height is `label.rbx` on the node and `label.vfx` here (`renamed_adnrs`); the node check accepts either spelling. `resync_balances` deletes every `Address` row and so every link: run `sync_adnrs` after it.
