@@ -1352,6 +1352,23 @@ def btc_name_record(btc_address, sender):
     return records.filter(address=sender).first() or records.first()
 
 
+def vfx_name_of(address):
+    """The VFX name [address] holds, or None. Core keeps one per address."""
+    return Adnr.objects.filter(is_btc=False, address=address).order_by("pk").first()
+
+
+def link_vfx_name(address, adnr):
+    """Make [address] the one Address row linked to [adnr], creating the row
+    when the explorer has not seen the address yet: sync_block indexes a
+    transaction before it writes the balance rows of its parties, so a name
+    sent to a new address otherwise had no row to link and
+    /api/addresses/adnr/<domain>/ could not find it."""
+    Address.objects.filter(adnr=adnr).exclude(address=address).update(adnr=None)
+    row, _ = Address.objects.get_or_create(address=address)
+    row.adnr = adnr
+    row.save(update_fields=["adnr"])
+
+
 def process_adnr(tx):
     if tx.type != Transaction.Type.ADDRESS:
         print("Not an ADNR TX")
@@ -1377,6 +1394,15 @@ def process_adnr(tx):
         if is_btc and "BTCAddress" in parsed:
             btc_address = parsed["BTCAddress"]
 
+        if not is_btc and vfx_name_of(address) is not None:
+            # Core's Adnr.SaveAdnr stores nothing when the sender already holds
+            # a name (validation refuses it, but a transaction on Core's
+            # BadADNRTxList skips validation). Its "name taken" check is not
+            # mirrored: a name from before V4Height is "label.rbx" on the node
+            # and "label.vfx" here, and the node let "label.vfx" be taken again.
+            print(f"ADNR create {tx.hash} skipped: {address} already holds a name")
+            return
+
         adnr = Adnr.objects.create(
             address=address,
             domain=domain,
@@ -1385,36 +1411,19 @@ def process_adnr(tx):
             btc_address=btc_address,
         )
         if not is_btc:
-            try:
-                address = Address.objects.get(address=tx.from_address)
-                address.adnr = adnr
-                address.save()
-            except Address.DoesNotExist:
-                pass
+            link_vfx_name(tx.from_address, adnr)
 
     elif kind == "AdnrTransfer()":
-
-        try:
-            adnr = Adnr.objects.get(domain=domain)
+        # Core moves the sender's name, whatever the Name field says
+        # (StateData.TransferAdnr finds it by FromAddress).
+        adnr = vfx_name_of(tx.from_address)
+        if adnr is None:
+            print(f"ADNR transfer {tx.hash}: {tx.from_address} holds no name")
+        else:
             adnr.transfer_transactions.add(tx)
             adnr.address = tx.to_address
             adnr.save()
-            try:
-                address = Address.objects.get(address=tx.from_address)
-                address.adnr = None
-                address.save()
-            except Address.DoesNotExist:
-                pass
-
-            # The block worker indexes a transaction before it creates the
-            # address rows for it, so a recipient seen for the first time has
-            # no row yet: create it here, or the name would resolve to nobody.
-            address, _ = Address.objects.get_or_create(address=tx.to_address)
-            address.adnr = adnr
-            address.save()
-
-        except Adnr.DoesNotExist:
-            print(f"ADNR not found with domain {domain}")
+            link_vfx_name(tx.to_address, adnr)
 
     elif kind == "BTCAdnrTransfer()":
 
@@ -1439,12 +1448,13 @@ def process_adnr(tx):
             adnr.transfer_transactions.add(tx)
 
     elif kind == "AdnrDelete()":
-        try:
-
-            adnr = Adnr.objects.get(domain=domain)
+        # Core deletes the sender's name (StateData.DeleteAdnr); the owner's
+        # link is cleared by the foreign key (SET_NULL).
+        adnr = vfx_name_of(tx.from_address)
+        if adnr is None:
+            print(f"ADNR delete {tx.hash}: {tx.from_address} holds no name")
+        else:
             adnr.delete()
-        except Adnr.DoesNotExist:
-            print(f"ADNR not found with domain {domain}.")
 
     elif kind == "BTCAdnrDelete()":
         if "BTCFromAddress" in parsed:

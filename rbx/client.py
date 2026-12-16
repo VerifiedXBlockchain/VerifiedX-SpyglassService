@@ -1067,3 +1067,51 @@ def get_vbtc_v2_ownership_transfer_data(sc_uid: str, to_address: str, locator: s
 
 
 # endregion
+
+
+# region Names (ADNR)
+
+
+def _name_lookup(path: str) -> dict:
+    """GET a V2 name lookup. Core returns the JSON as a string body; a body
+    that is itself a JSON string is decoded twice. Raises RBXException when
+    the node does not answer, so an outage is never read as "no name"."""
+    url = join_url(BASE_URL, path)
+    try:
+        response = _get_session().get(url, timeout=NODE_READ_TIMEOUT)
+    except requests.RequestException as e:
+        raise RBXException(f"Name lookup {path} failed: {e}") from e
+    if response.status_code != 200:
+        raise RBXException(f"Name lookup {path} answered {response.status_code}")
+    try:
+        body = response.json()
+        if isinstance(body, str):
+            body = json.loads(body)
+    except (json.JSONDecodeError, ValueError) as e:
+        raise RBXException(f"Name lookup {path} answered something that is not JSON") from e
+    if not isinstance(body, dict):
+        raise RBXException(f"Name lookup {path} answered an unexpected shape")
+    return body
+
+
+def resolve_name(name: str) -> Optional[str]:
+    """The node's answer for a name (V2/ResolveAdnr): the owner's VFX address
+    for a .vfx or .rbx name, the Bitcoin address for a .btc name; None when
+    the node holds no such name."""
+    from urllib.parse import quote
+
+    body = _name_lookup(f"api/V2/ResolveAdnr/{quote(name, safe='')}")
+    return body.get("Address") if body.get("Success") else None
+
+
+def resolve_address_name(address: str, asset: str) -> Optional[str]:
+    """The name the node holds for an address (V2/ResolveAddressAdnr): asset
+    "rbx" looks a VFX address up among VFX names, "btc" a Bitcoin address
+    among BTC names. None when it holds none."""
+    from urllib.parse import quote
+
+    body = _name_lookup(f"api/V2/ResolveAddressAdnr/{quote(address, safe='')}/{asset}")
+    return body.get("Adnr") if body.get("Success") else None
+
+
+# endregion
