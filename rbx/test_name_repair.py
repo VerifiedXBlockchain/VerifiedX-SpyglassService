@@ -8,7 +8,7 @@ import tempfile
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 
 from rbx import name_repair
 from rbx.exceptions import RBXException
@@ -118,12 +118,23 @@ class NameRepairRunTests(TestCase):
                 queued.assert_not_called()
         self.assertIsNone(Address.objects.get(address=FRESH).adnr)
 
-    def test_a_snapshot_is_read_with_writers_locked_out(self):
-        from unittest.mock import patch
 
-        with patch("rbx.name_repair.lock_names", wraps=name_repair.lock_names) as lock:
-            run("--snapshot")
-        lock.assert_called_once_with("SHARE")
+
+class SnapshotIsolationTests(TransactionTestCase):
+    """Outside a transaction (as the command runs on Porter), not wrapped in
+    the test case's own one."""
+
+    def test_a_snapshot_reads_one_repeatable_read_transaction_and_locks_nothing(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        index_history()
+        with CaptureQueriesContext(connection) as queries:
+            dump = json.loads(run("--snapshot"))
+        statements = [q["sql"] for q in queries.captured_queries]
+        self.assertIn("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", statements)
+        self.assertFalse([sql for sql in statements if sql.startswith("LOCK TABLE")])
+        self.assertEqual([name["domain"] for name in dump["names"]], ["alice.vfx"])
 
 
 class CompareWithNodeTests(TestCase):
