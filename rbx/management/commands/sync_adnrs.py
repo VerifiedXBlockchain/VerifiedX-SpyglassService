@@ -15,10 +15,12 @@ class Command(BaseCommand):
     )
 
     def add_arguments(self, parser):
-        parser.add_argument("--async", action="store_true", help="Queue the rebuild on Celery (no report).")
-        parser.add_argument("--dry-run", action="store_true", help="Run the rebuild, report, roll it all back.")
-        parser.add_argument("--snapshot", action="store_true", help="Print every name and link as JSON; change nothing.")
-        parser.add_argument("--restore", metavar="PATH", help="Put back a --snapshot dump (a file, or - for stdin).")
+        # One mode at a time: a preview must never fall through to a change.
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--async", action="store_true", help="Queue the rebuild on Celery (no report).")
+        mode.add_argument("--dry-run", action="store_true", help="Run the rebuild, report, roll it all back.")
+        mode.add_argument("--snapshot", action="store_true", help="Print every name and link as JSON; change nothing.")
+        mode.add_argument("--restore", metavar="PATH", help="Put back a --snapshot dump (a file, or - for stdin).")
         parser.add_argument("--skip-node", action="store_true", help="Leave out the comparison with the node.")
 
     def handle(self, *args, **options):
