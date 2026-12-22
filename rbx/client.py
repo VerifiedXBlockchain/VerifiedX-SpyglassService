@@ -844,25 +844,27 @@ def connect_to_shop(
     shop_url: str, attempt=1, max_attempts=5, force_new_connection=False
 ) -> Tuple[bool, bool]:  # [IsConnected, NewConnection]
 
-    if not force_new_connection:
-
-        if is_already_connected_to_shop(shop_url):
+    try:
+        if not force_new_connection and is_already_connected_to_shop(shop_url):
             logging.info("Already connected to shop")
             return True, False
 
-    address = settings.RBX_SHOP_CRAWLER_KEYPAIR_ADDRESS
+        address = settings.RBX_SHOP_CRAWLER_KEYPAIR_ADDRESS
 
-    logging.info(f"Connecting to shop ({shop_url})...")
+        logging.info(f"Connecting to shop ({shop_url})...")
 
-    url = join_url(
-        SHOP_CRAWLER_BASE_URL, f"wsapi/WebShopV1/ConnectToDecShop/{address}/{shop_url}"
-    )
-    response = _http.get(url)
+        url = join_url(
+            SHOP_CRAWLER_BASE_URL, f"wsapi/WebShopV1/ConnectToDecShop/{address}/{shop_url}"
+        )
+        response = _http.get(url)
 
-    if response.text == "true":
-        success = ping_check(shop_url)
-        logging.info("Connected.")
-        return success, True
+        if response.text == "true":
+            success = ping_check(shop_url)
+            logging.info("Connected.")
+            return success, True
+    except InvalidNodePath:
+        logging.error("Invalid shop URL %r", shop_url)
+        return False, True
 
     if attempt < max_attempts:
         logging.info("Not connected. Trying again in 3 seconds")

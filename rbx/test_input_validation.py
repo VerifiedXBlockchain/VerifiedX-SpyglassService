@@ -6,7 +6,9 @@ from unittest.mock import call, patch
 from urllib.parse import quote, unquote
 from uuid import uuid4
 
+from django.core.management import call_command
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APIRequestFactory
 
 from api.raw.views import SmartContractDataView
@@ -14,6 +16,7 @@ from rbx import client, tasks
 from rbx.exceptions import InvalidMintPayload, InvalidNodePath, RBXException, UnsafeAssetFileName
 from rbx.models import Nft, Transaction, UnindexedMint
 from rbx.tests import make_block, make_tx
+from shop.models import Shop
 
 
 class _Node(BaseHTTPRequestHandler):
@@ -207,6 +210,38 @@ class NodeInputTests(_NodeTestCase):
             ("/dstapi/DSTV1/GetNetworkDecShopInfo/rbx://name", None),
             ("/a..b/.name?value=/../x", None),
         ])
+
+
+class ShopCrawlerTests(_NodeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.first = Shop.objects.create(
+            shop_id=1, unique_id="first", url="rbx://a/../b", last_crawled=timezone.now(),
+        )
+        self.second = Shop.objects.create(shop_id=2, unique_id="second", url="rbx://ordinary")
+
+    def test_invalid_shop_is_offline_and_the_next_shop_is_updated(self):
+        self.second.offline_at = timezone.now()
+        self.second.save()
+        with patch.object(client.requests, "get") as get, patch.object(client, "ping_check", return_value=True):
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = {"Success": True, "Connected": False}
+            get.return_value.text = "true"
+            call_command("shop_online_crawler", "--all")
+        self.first.refresh_from_db()
+        self.second.refresh_from_db()
+        self.assertIsNotNone(self.first.offline_at)
+        self.assertIsNone(self.second.offline_at)
+
+    def test_synchronous_crawl_continues_after_an_invalid_shop(self):
+        with patch.object(client.requests, "get") as get:
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = {"Success": False, "Message": "Offline"}
+            call_command("crawl_online_shops")
+        self.second.refresh_from_db()
+        self.assertIsNotNone(self.second.last_crawled)
+        get.assert_called_once()
+        self.assertTrue(get.call_args.args[0].endswith("/rbx://ordinary"))
 
 
 def feature(kind, value):

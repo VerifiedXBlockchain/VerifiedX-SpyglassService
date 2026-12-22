@@ -1,5 +1,8 @@
+import logging
+
 from django.core.management.base import BaseCommand
 from django.utils import timezone
+from rbx.exceptions import InvalidNodePath
 from shop.tasks import import_shop
 from shop.models import Shop
 
@@ -25,6 +28,9 @@ class Command(BaseCommand):
             if apply_async:
                 import_shop.apply_async(args=[shop.url])
             else:
-                import_shop(shop.url)
+                try:
+                    import_shop(shop.url)
+                except InvalidNodePath:
+                    logging.error("Invalid shop URL %r", shop.url)
             shop.last_crawled = timezone.now()
             shop.save()
