@@ -1,9 +1,12 @@
 import json
+import re
 import requests
 import pdf2image
 from project.celery import app
 from rbx.exceptions import RBXException
 import logging
+from rbx.client import is_safe_asset_file_name
+from rbx.models import Nft
 from project.utils.string import get_random_string
 import string
 from .models import Shop, Listing, Bid
@@ -70,7 +73,9 @@ def _apply_legacy_shop_record(url: str, data: dict):
 @app.task(autoretry_for=[RBXException])
 def remote_nft_media_to_urls(sc_id: str) -> list[str]:
 
-    from rbx.models import Nft
+    if not isinstance(sc_id, str) or not re.fullmatch(r"[0-9a-fA-F]{32}:[0-9]+", sc_id):
+        logging.warning("Skipping invalid contract ID %r", sc_id)
+        return
 
     try:
         nft = Nft.objects.get(identifier=sc_id)
@@ -78,9 +83,9 @@ def remote_nft_media_to_urls(sc_id: str) -> list[str]:
         print(f"Could not find NFT with identifier of {sc_id}")
         return
 
-    asset_filenames = [nft.primary_asset_name]  # TODO: handle multi asset
+    asset_filenames = [nft.primary_asset_name]
 
-    data = json.loads(nft.smart_contract_data)
+    data = json.loads(nft.smart_contract_data or "{}")
     if "SmartContractMain" in data:
         d = data["SmartContractMain"]
         if "Features" in d and d["Features"] and len(d["Features"]) > 0:
@@ -97,14 +102,15 @@ def remote_nft_media_to_urls(sc_id: str) -> list[str]:
                     if "FeatureFeatures" in f and f["FeatureFeatures"]:
                         phases = f["FeatureFeatures"]
                         for phase in phases:
-                            if "SmartContractAsset" in phase:
-                                if "Name" in phase["SmartContractAsset"]:
-                                    asset_filenames.append(
-                                        phase["SmartContractAsset"]["Name"]
-                                    )
+                            asset = phase.get("SmartContractAsset")
+                            if isinstance(asset, dict) and "Name" in asset:
+                                asset_filenames.append(asset["Name"])
 
     asset_urls = {}
     for f in asset_filenames:
+        if not isinstance(f, str) or not f or not is_safe_asset_file_name(f):
+            logging.warning("Skipping invalid asset name %r for %s", f, sc_id)
+            continue
         remote_path = (
             f"{settings.RBX_SHOP_ASSETS_FOLDER_PATH}/{sc_id.replace(':', '')}/{f}"
         )
@@ -113,6 +119,8 @@ def remote_nft_media_to_urls(sc_id: str) -> list[str]:
 
         asset_urls[f] = url
 
+    if not asset_urls:
+        return
     nft.asset_urls = asset_urls
     nft.save()
 
