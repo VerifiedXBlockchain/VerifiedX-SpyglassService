@@ -1,5 +1,6 @@
 import json
 import re
+import tempfile
 import requests
 import pdf2image
 from project.celery import app
@@ -114,8 +115,9 @@ def remote_nft_media_to_urls(sc_id: str) -> list[str]:
         remote_path = (
             f"{settings.RBX_SHOP_ASSETS_FOLDER_PATH}/{sc_id.replace(':', '')}/{f}"
         )
-        path = scp_down_file(remote_path)
-        url = upload_to_s3(sc_id, path, bucket=settings.AWS_BUCKET_NFT_ASSETS)
+        with tempfile.TemporaryDirectory(dir=settings.RBX_TEMP_PATH) as local_dir:
+            path = scp_down_file(remote_path, local_dir)
+            url = upload_to_s3(sc_id, path, bucket=settings.AWS_BUCKET_NFT_ASSETS)
 
         asset_urls[f] = url
 
