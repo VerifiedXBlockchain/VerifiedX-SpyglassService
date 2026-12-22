@@ -254,7 +254,7 @@ def scp_up_url(url: str):
     return remote_path
 
 
-def scp_down_file(remote_path: str):
+def scp_down_file(remote_path: str, local_dir: str):
     with closing(paramiko.SSHClient()) as ssh_client:
         ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         ssh_client.connect(
@@ -270,6 +270,6 @@ def scp_down_file(remote_path: str):
         if ".." in path.parts or PurePosixPath(folder) not in path.parents:
             raise ValueError("The file must be inside the assets folder.")
 
-        local_path = f"{settings.RBX_TEMP_PATH}/{os.path.basename(remote_path)}"
+        local_path = os.path.join(local_dir, os.path.basename(remote_path))
         sftp.get(resolved, local_path)
         return local_path

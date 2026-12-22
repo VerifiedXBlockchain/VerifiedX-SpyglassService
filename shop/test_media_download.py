@@ -37,7 +37,7 @@ class MediaDownloadTests(TestCase):
         self.upload = upload.start()
         self.addCleanup(upload.stop)
 
-    def make_nft(self, primary, multi=(), phases=()):
+    def make_nft(self, primary, multi=(), phases=(), identifier=CONTRACT):
         features = [
             {"FeatureName": 2, "FeatureFeatures": [{"FileName": name} for name in multi]},
             {"FeatureName": 0, "FeatureFeatures": [{"SmartContractAsset": None}] + [
@@ -45,10 +45,62 @@ class MediaDownloadTests(TestCase):
             ]},
         ]
         return Nft.objects.create(
-            identifier=CONTRACT, primary_asset_name=primary, primary_asset_size=1,
+            identifier=identifier, primary_asset_name=primary, primary_asset_size=1,
             smart_contract_data=json.dumps({"SmartContractMain": {"Features": features}}),
             minted_at=timezone.now(), asset_urls={"old": "saved"},
         )
+
+    @override_settings(AWS_ACCESS_KEY="test", AWS_SECRET_KEY="test")
+    def test_asset_with_the_key_file_name_keeps_its_name_and_content(self):
+        key = self.temp / "id_rsa"
+        key.write_bytes(b"key")
+        nft = self.make_nft(key.name)
+        self.upload.side_effect = media.upload_to_s3
+        uploaded = {}
+
+        def upload_file(path, bucket, name, **kwargs):
+            uploaded[name] = Path(path).read_bytes()
+
+        with self.settings(RBX_WALLET_SSH_KEY_PATH=str(key)), patch.object(media.boto3, "client") as s3:
+            s3.return_value.upload_file.side_effect = upload_file
+            tasks.remote_nft_media_to_urls(CONTRACT)
+
+        name = f"{CONTRACT.replace(':', '')}/{key.name}"
+        nft.refresh_from_db()
+        self.assertEqual(key.read_bytes(), b"key")
+        self.assertEqual(uploaded, {name: b"image"})
+        self.assertEqual(nft.asset_urls, {key.name: f"https://nft.s3.amazonaws.com/{name}"})
+        self.assertEqual(list(self.temp.iterdir()), [key])
+
+    def test_same_name_on_two_contracts_uses_distinct_download_folders(self):
+        for identifier in (CONTRACT, CONTRACT + "4"):
+            self.make_nft("image.png", identifier=identifier)
+            tasks.remote_nft_media_to_urls(identifier)
+        first, second = [Path(download.args[1]) for download in self.sftp.get.call_args_list]
+        self.assertNotEqual(first.parent, second.parent)
+        for path in (first, second):
+            self.assertEqual(path.parent.parent, self.temp)
+            self.assertEqual(path.name, "image.png")
+        self.assertEqual(list(self.temp.iterdir()), [])
+
+    def test_partial_download_is_removed_on_failure(self):
+        def partial_download(remote, local):
+            Path(local).write_bytes(b"partial")
+            raise OSError
+
+        self.make_nft("image.png")
+        self.sftp.get.side_effect = partial_download
+        with self.assertRaises(OSError):
+            tasks.remote_nft_media_to_urls(CONTRACT)
+        self.upload.assert_not_called()
+        self.assertEqual(list(self.temp.iterdir()), [])
+
+    def test_download_is_removed_on_upload_failure(self):
+        self.make_nft("image.png")
+        self.upload.side_effect = OSError
+        with self.assertRaises(OSError):
+            tasks.remote_nft_media_to_urls(CONTRACT)
+        self.assertEqual(list(self.temp.iterdir()), [])
 
     def test_invalid_contract_ids_are_skipped(self):
         for sc_id in (
@@ -85,12 +137,13 @@ class MediaDownloadTests(TestCase):
             tasks.remote_nft_media_to_urls(CONTRACT)
         names = ["image.png", "extra.png", "phase.png"]
         folder = f"{FOLDER}/{CONTRACT.replace(':', '')}"
-        self.assertEqual(self.sftp.get.call_args_list, [
-            call(f"{folder}/{name}", str(self.temp / name)) for name in names
-        ])
-        self.assertEqual(self.upload.call_args_list, [
-            call(CONTRACT, str(self.temp / name), bucket="nft") for name in names
-        ])
+        for name, download, upload in zip(
+            names, self.sftp.get.call_args_list, self.upload.call_args_list, strict=True
+        ):
+            local = download.args[1]
+            self.assertEqual(Path(local).name, name)
+            self.assertEqual(download, call(f"{folder}/{name}", local))
+            self.assertEqual(upload, call(CONTRACT, local, bucket="nft"))
         self.assertEqual(Nft.objects.get(pk=CONTRACT).asset_urls, {
             name: f"https://cdn.example/{name}" for name in names
         })
@@ -100,7 +153,7 @@ class MediaDownloadTests(TestCase):
         source = f"{FOLDER}/sc/image.png"
         target = "/data/files/sc/original.png"
         self.sftp.normalize.side_effect = {FOLDER: "/data/files", source: target}.__getitem__
-        local = media.scp_down_file(source)
+        local = media.scp_down_file(source, str(self.temp))
         self.assertEqual(local, str(self.temp / "image.png"))
         self.assertEqual(Path(local).read_bytes(), b"image")
         self.sftp.get.assert_called_once_with(target, local)
@@ -111,7 +164,7 @@ class MediaDownloadTests(TestCase):
         for target in (FOLDER, "/a/Assets2/image.png", "/a/Assets/../image.png", "/elsewhere/image.png"):
             self.sftp.normalize.side_effect = {FOLDER: FOLDER, source: target}.__getitem__
             with self.subTest(target=target), self.assertRaises(ValueError):
-                media.scp_down_file(source)
+                media.scp_down_file(source, str(self.temp))
             self.ssh.close.assert_called_once()
             self.ssh.close.reset_mock()
         self.sftp.get.assert_not_called()
@@ -121,6 +174,6 @@ class MediaDownloadTests(TestCase):
         for operation in (self.sftp.get, self.sftp.normalize, self.ssh.connect):
             operation.side_effect = OSError
             with self.assertRaises(OSError):
-                media.scp_down_file(f"{FOLDER}/image.png")
+                media.scp_down_file(f"{FOLDER}/image.png", str(self.temp))
             self.ssh.close.assert_called_once()
             self.ssh.close.reset_mock()
