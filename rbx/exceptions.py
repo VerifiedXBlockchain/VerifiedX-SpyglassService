@@ -2,6 +2,14 @@ class RBXException(Exception):
     pass
 
 
+class InvalidNodePath(Exception):
+    pass
+
+
+class InvalidMintPayload(Exception):
+    pass
+
+
 class UnsafeAssetFileName(Exception):
     """An NFT asset name the CLI would refuse as a file name (VX-04)."""
 

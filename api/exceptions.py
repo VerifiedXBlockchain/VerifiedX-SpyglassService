@@ -7,6 +7,8 @@ from rest_framework.response import Response
 from rest_framework.views import exception_handler as drf_exception_handler
 from rest_framework.views import set_rollback
 
+from rbx.exceptions import InvalidNodePath
+
 
 class BadRequest(APIException):
     status_code = status.HTTP_400_BAD_REQUEST
@@ -37,6 +39,8 @@ def exception_handler(exc, context):
     failed node call) a JSON 500 instead of Django's HTML page. The body
     names nothing internal; the error is reported as before (Django's
     got_request_exception signal, which Sentry listens to) and logged."""
+    if isinstance(exc, InvalidNodePath):
+        exc = BadRequest({"error": "Invalid node path."})
     response = drf_exception_handler(exc, context)
     if response is not None or settings.DEBUG:
         return response

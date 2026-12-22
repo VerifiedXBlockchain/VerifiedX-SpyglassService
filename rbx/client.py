@@ -1,10 +1,12 @@
 import json
+import re
 import string
 import threading
 import time
 import unicodedata
 from decimal import Decimal
 from typing import List, Optional, Tuple
+from urllib.parse import unquote, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -13,7 +15,10 @@ from django.conf import settings
 from django.utils import timezone
 
 from project.utils.url import join_url
-from rbx.exceptions import RBXException, UnsafeAssetFileName, UnsafeContractUid
+from rbx.exceptions import (
+    InvalidMintPayload, InvalidNodePath, RBXException, UnsafeAssetFileName, UnsafeContractUid,
+)
+from rbx.mint_payload import build_mint_payload
 from rbx.models import Nft
 from shop.models import Bid
 import logging
@@ -48,6 +53,20 @@ def _node_headers(url: str) -> dict:
     return {"apitoken": token} if token else {}
 
 
+def _check_node_path(url: str) -> None:
+    path = urlsplit(url).path
+    for _ in range(5):
+        decoded = unquote(path)
+        if decoded == path:
+            break
+        path = decoded
+    else:
+        if re.search(r"%[0-9a-fA-F]{2}", path):
+            raise InvalidNodePath("Invalid node path.")
+    if any(part in (".", "..") for part in path.replace("\\", "/").split("/")):
+        raise InvalidNodePath("Invalid node path.")
+
+
 class _NodeHttp:
     """requests.get/post that attach the node token (see _node_headers).
 
@@ -56,6 +75,7 @@ class _NodeHttp:
 
     @staticmethod
     def _kwargs(url: str, kwargs: dict) -> dict:
+        _check_node_path(url)
         token_headers = _node_headers(url)
         if token_headers:
             kwargs["headers"] = {**token_headers, **(kwargs.get("headers") or {})}
@@ -152,6 +172,7 @@ def get_cli_version() -> Optional[str]:
 
 def get_info() -> Optional[dict]:
     url = join_url(BASE_URL, "api/V1/GetWalletInfo")
+    _check_node_path(url)
     response = _get_session().get(url, timeout=CLI_TIMEOUT)
 
     if response.status_code != 200:
@@ -178,6 +199,7 @@ def get_master_nodes() -> List[dict]:
 
 def get_block(height: int) -> Optional[dict]:
     url = join_url(BASE_URL, f"api/V1/SendBlock/{height}")
+    _check_node_path(url)
     response = _get_session().get(url, timeout=CLI_TIMEOUT)
 
     if response.status_code != 200:
@@ -283,85 +305,49 @@ def is_new_mint_contract_uid(contract_uid) -> bool:
 
 def _asset_file_names(payload: dict) -> List[str]:
     """Every asset name nft_data forwards to GetSCMintDeployData."""
+    def objects(items):
+        if isinstance(items, list):
+            yield from (item for item in items if isinstance(item, dict))
+
     names = []
     primary = payload.get("SmartContractAsset")
-    if primary:
+    if isinstance(primary, dict):
         names.append(primary.get("Name"))
-    for feature in payload.get("Features") or []:
+    for feature in objects(payload.get("Features")):
+        items = objects(feature.get("FeatureFeatures"))
         if feature.get("FeatureName") == 2:
-            names.extend(asset.get("FileName") for asset in feature.get("FeatureFeatures") or [])
+            names.extend(asset.get("FileName") for asset in items)
         if feature.get("FeatureName") == 0:
-            for phase in feature.get("FeatureFeatures") or []:
-                if phase.get("SmartContractAsset"):
-                    names.append(phase["SmartContractAsset"].get("Name"))
+            for phase in items:
+                asset = phase.get("SmartContractAsset")
+                if isinstance(asset, dict):
+                    names.append(asset.get("Name"))
     return [name for name in names if isinstance(name, str) and name]
 
 
 def nft_data(payload: dict, *args) -> Optional[dict]:
-    """Mint deploy data for the wallet's contract.
-
-    Raises UnsafeContractUid before any upload when the payload names its own
-    contract UID (the node would use it as a folder name unchecked), and
-    UnsafeAssetFileName when an asset name would mint but later fail beacon
-    uploads and shop thumbnails.
-    """
+    """Validate the mint, upload its assets and request deploy data."""
     logger = logging.getLogger(__name__)
     url = join_url(SHOP_BASE_URL, f"txapi/txv1/GetSCMintDeployData/")
 
+    if not isinstance(payload, dict):
+        raise InvalidMintPayload("The mint payload must be an object.")
     for key, value in payload.items():
-        # The node reads JSON keys without regard to case.
-        if key.lower() == "smartcontractuid" and not is_new_mint_contract_uid(value):
-            raise UnsafeContractUid(value)
+        if isinstance(key, str) and key.lower() == "smartcontractuid":
+            if not is_new_mint_contract_uid(value):
+                raise UnsafeContractUid(value)
 
     for file_name in _asset_file_names(payload):
         if not is_safe_asset_file_name(file_name):
             raise UnsafeAssetFileName(file_name)
 
+    mint, uploads = build_mint_payload(payload)
     asset_urls = {}
+    for asset, name, source in uploads:
+        asset["Location"] = scp_up_url(source)
+        asset_urls[name] = source
 
-    if "SmartContractAsset" in payload and payload["SmartContractAsset"]:
-
-        primary_asset_url = payload["SmartContractAsset"]["Location"]
-        if primary_asset_url != "default":
-
-            path = scp_up_url(primary_asset_url)
-            payload["SmartContractAsset"]["Location"] = path
-            asset_urls[payload["SmartContractAsset"]["Name"]] = primary_asset_url
-
-    if "Features" in payload:
-        feature_i = 0
-        for feature in payload["Features"]:
-            if feature["FeatureName"] == 2:
-                assets = feature["FeatureFeatures"] or []
-                asset_i = 0
-                for asset in assets:
-                    asset_url = asset["Location"]
-                    if asset_url != "default":
-                        path = scp_up_url(asset_url)
-                        payload["Features"][feature_i]["FeatureFeatures"][asset_i][
-                            "Location"
-                        ] = path
-                        asset_urls[asset["FileName"]] = asset_url
-
-                    asset_i += 1
-            if feature["FeatureName"] == 0:
-                phases = feature["FeatureFeatures"]
-                asset_i = 0
-                for phase in phases:
-                    if "SmartContractAsset" in phase and phase["SmartContractAsset"]:
-                        asset_url = phase["SmartContractAsset"]["Location"]
-                        if asset_url != "default":
-                            path = scp_up_url(asset_url)
-                            payload["Features"][feature_i]["FeatureFeatures"][asset_i][
-                                "SmartContractAsset"
-                            ]["Location"] = path
-                            asset_urls[phase["SmartContractAsset"]["Name"]] = asset_url
-
-                    asset_i += 1
-
-            feature_i += 1
-
-    response = _http.post(url, json=payload)
+    response = _http.post(url, json=mint)
 
     logger.debug(f"NFT data response: {response.text}")
 
@@ -595,22 +581,6 @@ def get_tx_hash(tx: dict) -> Optional[str]:
         return None
 
 
-def validate_signature(message: str, address: str, signature: str) -> bool:
-    url = join_url(
-        BASE_URL, f"/txapi/txV1/ValidateSignature/{message}/{address}/{signature}/"
-    )
-    response = _http.get(url)
-
-    if response.status_code != 200:
-        raise RBXException
-
-    try:
-        data = response.json()
-        return data["Result"] == "Success"
-    except (json.JSONDecodeError, KeyError):
-        return False
-
-
 def handle_raw_transaction(tx: dict, execute: bool = False) -> bool:
     path = "SendRawTransaction" if execute else "VerifyRawTransaction"
     url = join_url(BASE_URL, f"/txapi/txV1/{path}")
@@ -644,6 +614,9 @@ def get_nft(id: str, attempt=0) -> Tuple[dict, int]:
         # This runs inside sync_block's per-block DB transaction — the
         # timeout bounds how long a hung CLI can hold that transaction open.
         response = _http.get(url, timeout=CLI_TIMEOUT)
+    except InvalidNodePath:
+        logger.error("Invalid node path for NFT %r", id)
+        return None
     except Exception as e:
         logger.error(f"NFT get data exception: {e}")
         time.sleep(5)
@@ -721,7 +694,15 @@ def get_network_metrics() -> Optional[dict]:
 # region Transactions
 
 
-def validate_signature(message, address, signature):
+def has_valid_signature_shape(signature) -> bool:
+    return isinstance(signature, str) and re.fullmatch(
+        r"[A-Za-z0-9+/]+={0,2}\.[1-9A-HJ-NP-Za-km-z]+", signature
+    ) is not None
+
+
+def validate_signature(message: str, address: str, signature: str) -> bool:
+    if not has_valid_signature_shape(signature):
+        return False
     url = join_url(
         BASE_URL, f"txapi/TXV1/ValidateSignature/{message}/{address}/{signature}"
     )
@@ -1340,11 +1321,9 @@ def execute_vbtc_v2_ceremony(payload: dict):
 
 
 def get_vbtc_v2_ceremony_status(ceremony_id: str):
-    return _vbtc_v2_request(
-        "get",
-        f"vbtcapi/vbtc/GetCeremonyStatus/{ceremony_id}",
-        timeout=10,
-    )
+    path = f"vbtcapi/vbtc/GetCeremonyStatus/{ceremony_id}"
+    _check_node_path(join_url(BASE_URL, path))
+    return _vbtc_v2_request("get", path, timeout=10)
 
 
 # Contract Creation
@@ -1480,16 +1459,17 @@ def vbtc_v2_beacon_upload(sc_uid: str, to_address: str, signature: str):
         if data.get("Success"):
             return {"success": True, "locator": data.get("Locator")}
         return {"success": False, "message": data.get("Message", "Beacon upload failed")}
+    except InvalidNodePath:
+        raise
     except Exception as e:
         logger.error(f"V2 beacon upload failed: {e}")
         return {"success": False, "message": str(e)}
 
 
 def get_vbtc_v2_ownership_transfer_data(sc_uid: str, to_address: str, locator: str):
-    return _vbtc_v2_request(
-        "get",
-        f"vbtcapi/vbtc/GetVBTCOwnershipTransferData/{sc_uid}/{to_address}/{locator}",
-    )
+    path = f"vbtcapi/vbtc/GetVBTCOwnershipTransferData/{sc_uid}/{to_address}/{locator}"
+    _check_node_path(join_url(BASE_URL, path))
+    return _vbtc_v2_request("get", path)
 
 
 # endregion
@@ -1503,6 +1483,7 @@ def _name_lookup(path: str) -> dict:
     that is itself a JSON string is decoded twice. Raises RBXException when
     the node does not answer, so an outage is never read as "no name"."""
     url = join_url(BASE_URL, path)
+    _check_node_path(url)
     try:
         response = _get_session().get(url, timeout=NODE_READ_TIMEOUT)
     except requests.RequestException as e:
