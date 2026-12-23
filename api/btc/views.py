@@ -1,7 +1,6 @@
 import logging
 import math
 import re
-import time
 import requests
 from decimal import Decimal
 from datetime import datetime
@@ -107,15 +106,11 @@ class VbtcCompileDataView(GenericAPIView):
 
         address = kwargs["address"]
 
-        attempts = 0
-        while attempts < 5:
-
+        # Asked once: a client that wants to wait for the node asks again.
+        with NODE_SLOTS:
             data = get_vbtc_compile_data(address)
-            if data:
-
-                return Response(data, status=200)
-            attempts += 1
-            time.sleep(3)
+        if data:
+            return Response(data, status=200)
 
         return Response(
             {"error": "could not resolve data after 5 attempts"}, status=500
