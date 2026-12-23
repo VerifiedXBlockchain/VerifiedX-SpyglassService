@@ -1517,19 +1517,7 @@ def process_shop(tx):
 
 @app.task(autoretry_for=[RBXException])
 def sync_circulation():
-    total = Decimal(0)
-
     circulation = Circulation.load()
-
-    # Block zero balance
-    query = Transaction.objects.filter(height=0).aggregate(Sum("total_amount"))
-    total = query["total_amount__sum"] or Decimal(0)
-
-    rewards = Transaction.objects.filter(from_address="Coinbase_BlkRwd").aggregate(
-        Sum("total_amount")
-    )
-
-    total = total + (rewards["total_amount__sum"] or Decimal(0))
 
     # burn fees
     query = Transaction.objects.all().aggregate(Sum("total_fee"))
@@ -1552,8 +1540,6 @@ def sync_circulation():
         type=Transaction.Type.RESERVE,
         to_address="Reserve_Base",
     ).count() * Decimal(4.0)
-
-    # total = total - fees - adnr_burned_sum - dst_burned_sum - vault_burned_sum
 
     active_master_nodes = MasterNode.objects.filter(is_active=True).count()
     total_master_nodes = MasterNode.objects.all().count()

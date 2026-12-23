@@ -2,7 +2,8 @@ from unittest import mock
 
 from django.core.cache import cache
 from django.test import TestCase
-from django.utils import timezone
+
+from api.views import refresh_cli_version
 
 
 class NetworkMetricsViewTests(TestCase):
@@ -23,12 +24,9 @@ class CirculationViewTests(TestCase):
         cache.clear()
 
     def test_a_chain_with_no_transactions_syncs_instead_of_raising(self, _version):
-        from rbx.models import Circulation
+        from rbx.tasks import sync_circulation
 
-        circulation = Circulation.load()
-        Circulation.objects.filter(pk=circulation.pk).update(
-            updated_at=circulation.updated_at - timezone.timedelta(minutes=5)
-        )
+        sync_circulation()
 
         response = self.client.get("/api/circulation/")
 
@@ -37,6 +35,8 @@ class CirculationViewTests(TestCase):
         self.assertEqual(float(response.json()["lifetime_supply"]), 200000000)
 
     def test_cli_version_comes_from_the_node_and_is_cached(self, version):
+        refresh_cli_version()
+
         first = self.client.get("/api/circulation/").json()["cli_version"]
         second = self.client.get("/api/circulation/").json()["cli_version"]
 
@@ -45,6 +45,7 @@ class CirculationViewTests(TestCase):
 
     def test_cli_version_falls_back_when_the_node_does_not_answer(self, version):
         version.return_value = None
+        refresh_cli_version()
 
         response = self.client.get("/api/circulation/")
 

@@ -965,8 +965,7 @@ class RewindRetryTests(RewindTests):
         from rbx.models import NetworkMetrics
 
         def metrics():
-            with patch("api.views.NetworkMetrics.load", return_value=NetworkMetrics(created_at=timezone.now())), \
-                    patch("api.views.sync_network_metrics"):
+            with patch("api.views.NetworkMetrics.load", return_value=NetworkMetrics(created_at=timezone.now())):
                 return APIClient().get("/api/network-metrics/").json()["vbtc_v2_rewind_hold"]
 
         self.assertIsNone(metrics())
