@@ -240,3 +240,24 @@ class ScheduleTests(SimpleTestCase):
         for name in self.REFRESHES:
             task = schedule.app.tasks[entries[name].args[1].task]
             self.assertIn(getattr(task, "queue", None) or schedule.app.conf.task_default_queue, consumed)
+
+
+class BlockTransactionsTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def test_lists_the_blocks_own_transactions(self):
+        make_tx(make_block(0), "genesis", Transaction.Type.TX)
+        make_tx(make_block(7), "seven", Transaction.Type.TX)
+
+        for height, hashes in ((0, ["genesis"]), (7, ["seven"]), (8, []), (99999999999, [])):
+            response = self.client.get(f"/api/transaction/block/{height}/")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual([row["hash"] for row in response.json()["results"]], hashes)
+            self.assertEqual(response.json()["count"], len(hashes))
+
+    def test_block_zero_without_transactions_is_an_empty_page(self):
+        response = self.client.get("/api/transaction/block/0/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"count": 0, "page": 1, "num_pages": 1, "results": []})
