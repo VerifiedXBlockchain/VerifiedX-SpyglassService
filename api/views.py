@@ -1,40 +1,38 @@
 import json
-import datetime
-from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rbx.models import Circulation, NetworkMetrics
-from rbx.tasks import sync_circulation, sync_network_metrics
 from rbx.vbtc_dispatch import rewind_hold
 from django.conf import settings
 from django.core.cache import cache
 from rbx.client import get_cli_version
 
-# Served when the node does not answer GetCLIVersion.
+# Served until the node has answered GetCLIVersion.
 FALLBACK_CLI_VERSION = "5.0.1.xxx-beta"
 CLI_VERSION_CACHE_KEY = "node-cli-version"
+CLI_VERSION_CACHE_SECONDS = 24 * 60 * 60
+
+
+def refresh_cli_version():
+    """Store the node's CLI version (beat schedule). When the node does not
+    answer, the last known version stays."""
+    version = get_cli_version()
+    if version:
+        cache.set(CLI_VERSION_CACHE_KEY, version, CLI_VERSION_CACHE_SECONDS)
 
 
 def cli_version() -> str:
-    """The node's CLI version, cached 10 minutes (1 minute after a failure)."""
-    version = cache.get(CLI_VERSION_CACHE_KEY)
-    if version:
-        return version
-    version = get_cli_version()
-    if version:
-        cache.set(CLI_VERSION_CACHE_KEY, version, 600)
-        return version
-    cache.set(CLI_VERSION_CACHE_KEY, FALLBACK_CLI_VERSION, 60)
-    return FALLBACK_CLI_VERSION
+    return cache.get(CLI_VERSION_CACHE_KEY) or FALLBACK_CLI_VERSION
+
+
+# The figures below are refreshed by the beat schedule (project/celery.py);
+# the views only read the stored rows.
 
 
 @api_view(("GET",))
 def circulation(request):
     circulation = Circulation.load()
-    if circulation.updated_at < timezone.now() - datetime.timedelta(seconds=30):
-        sync_circulation()
-        circulation.refresh_from_db()
 
     data = {
         "balance": circulation.balance,
@@ -54,11 +52,6 @@ def circulation(request):
 @api_view(("GET",))
 def network_metrics(request):
     nm = NetworkMetrics.load()
-    if not nm:
-        sync_network_metrics()
-    elif nm.created_at is None or nm.created_at < timezone.now() - datetime.timedelta(seconds=10):
-        # created_at stays unset until the node has answered with metrics.
-        sync_network_metrics()
 
     data = {
         "block_difference_average": nm.block_difference_average,
@@ -75,10 +68,6 @@ def network_metrics(request):
 def circulation_balance(request):
     circulation = Circulation.load()
 
-    if circulation.updated_at < timezone.now() - datetime.timedelta(seconds=30):
-        sync_circulation()
-        circulation.refresh_from_db()
-
     return Response(
         circulation.balance, status=status.HTTP_200_OK, content_type="text/plain"
     )
@@ -87,10 +76,6 @@ def circulation_balance(request):
 @api_view(("GET",))
 def lifetime_balance(request):
     circulation = Circulation.load()
-
-    if circulation.updated_at < timezone.now() - datetime.timedelta(seconds=30):
-        sync_circulation()
-        circulation.refresh_from_db()
 
     return Response(
         circulation.lifetime_supply,

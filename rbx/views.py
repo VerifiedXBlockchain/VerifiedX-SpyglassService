@@ -14,12 +14,15 @@ from api.transaction.querysets import ALL_TRANSACTIONS_QUERYSET
 from rbx.models import Adnr, Transaction, Block, MasterNode
 from django.conf import settings
 from django.db.models import Q, Sum, F, Count, Avg
+from django.core.cache import cache
+from django.utils.cache import patch_response_headers
 from django.utils.decorators import method_decorator
-from api.decorators import cache_request
+
+STATS_ROWS_CACHE_KEY = "stats-rows"
+STATS_ROWS_CACHE_SECONDS = 24 * 60 * 60
 
 
-@cache_request
-def stats_view(request):
+def stats_rows():
 
     rows = []
 
@@ -30,7 +33,7 @@ def stats_view(request):
 
     # burned fees
     query = Transaction.objects.all().aggregate(Sum("total_fee"))
-    fees = Decimal(query["total_fee__sum"])
+    fees = Decimal(query["total_fee__sum"] or 0)
 
     rows.append(["Sum of Fees ", fees])
 
@@ -50,7 +53,7 @@ def stats_view(request):
     for entry in unique_adnr_amounts:
         rows.append([f"ADNR Amount @ {entry['total_amount']} vfx", entry["count"]])
 
-    adnr_burned_sum = Decimal(query["total_amount__sum"])
+    adnr_burned_sum = Decimal(query["total_amount__sum"] or 0)
     adnr_total = Adnr.objects.all().count()
 
     rows.append(["Total ADNRs", adnr_total])
@@ -75,7 +78,7 @@ def stats_view(request):
         type=Transaction.Type.DST_REGISTRATION
     ).count()
 
-    decshop_burned_sum = Decimal(query["total_amount__sum"])
+    decshop_burned_sum = Decimal(query["total_amount__sum"] or 0)
     rows.append(["Total Shop Registrations", total_decshop_registrations])
     rows.append(["Shop Amount Sum", decshop_burned_sum])
 
@@ -97,4 +100,18 @@ def stats_view(request):
     rows.append(["Circulating Supply", Decimal(200000000) - total_burned])
     rows.append(["LIfetime Supply", Decimal(200000000) - total_burned])
 
-    return render(request, "stats.html", context={"rows": rows})
+    return rows
+
+
+def refresh_stats_rows():
+    """Store the rows of the stats page (beat schedule)."""
+    cache.set(STATS_ROWS_CACHE_KEY, stats_rows(), STATS_ROWS_CACHE_SECONDS)
+
+
+def stats_view(request):
+    """The stored rows, the same for every query string; an empty table
+    until the first refresh."""
+    rows = cache.get(STATS_ROWS_CACHE_KEY) or []
+    response = render(request, "stats.html", context={"rows": rows})
+    patch_response_headers(response, settings.CACHE_TIMEOUT_DEFAULT)
+    return response
