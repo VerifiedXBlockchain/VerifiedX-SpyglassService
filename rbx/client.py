@@ -9,6 +9,7 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import NewConnectionError
 from urllib3.util.retry import Retry
 from django.conf import settings
 from django.utils import timezone
@@ -835,11 +836,20 @@ def withdraw_btc(payload: dict):
 # region vBTC V2
 
 
+def _never_left(error) -> bool:
+    """True when a request failed before the node could have received it."""
+    if isinstance(error, (requests.ConnectTimeout, InvalidNodePath)):
+        return True
+    cause = error.args[0] if error.args else None
+    return isinstance(getattr(cause, "reason", None), NewConnectionError)
+
+
 def _vbtc_v2_request(method, path, payload=None, timeout=NODE_WORK_TIMEOUT):
     """Shared helper for vBTC V2 CLI requests."""
     logger = logging.getLogger(__name__)
     url = join_url(BASE_URL, path)
     logger.info(f"VBTC_V2: {method.upper()} {url}")
+    sends = path.startswith("vbtcapi/vbtc/SendRaw")
     try:
         if method == "get":
             response = _http.get(url, timeout=timeout)
@@ -848,14 +858,17 @@ def _vbtc_v2_request(method, path, payload=None, timeout=NODE_WORK_TIMEOUT):
         if not response.ok:
             # The node answers a refusal with HTTP 200; anything else is from
             # something in between (a proxy's error page), not an answer.
+            # A 4xx turned the request away; after a 5xx it may have arrived.
+            sends = sends and response.status_code >= 500
             raise ValueError(f"HTTP {response.status_code}")
         result = response.json()
+        if sends and not isinstance(result, dict):
+            raise ValueError("The node's answer could not be read.")
     except Exception as e:
         logger.error(f"Error in vBTC V2 request {path}: {e}")
         message = str(e)
-        if isinstance(e, requests.ReadTimeout) and path.startswith("vbtcapi/vbtc/SendRaw"):
-            # The node has the transaction and may still send it.
-            message = "The node did not answer in time. The transaction may still have been sent."
+        if sends and not _never_left(e):
+            message = "The node gave no clear answer. The transaction may still have been sent."
         # No answer at all (a timeout, a refused connection, a body that is
         # not JSON), told apart from a refusal the node answered with.
         return {"Success": False, "Message": message, "Unreachable": True}
@@ -997,6 +1010,7 @@ def prepare_complete_withdrawal(payload: dict):
         "post",
         "vbtcapi/vbtc/PrepareCompleteWithdrawalRaw",
         payload,
+        timeout=NODE_LONG_TIMEOUT,
     )
 
 
