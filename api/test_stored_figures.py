@@ -209,8 +209,8 @@ class RefreshTests(TestCase):
 class ScheduleTests(SimpleTestCase):
     REFRESHES = {
         "Refresh Network Metrics": 10,
-        "Refresh Circulation": 20,
-        "Refresh Stats": 50,
+        "Refresh Circulation": 30,
+        "Refresh Stats": 300,
         "Refresh CLI Version": 60,
     }
 
