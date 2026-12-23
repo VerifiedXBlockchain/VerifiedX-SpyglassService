@@ -991,7 +991,7 @@ class VbtcV2BeaconUploadView(GenericAPIView):
         to_address = self.kwargs["to_address"]
         signature = self.kwargs["signature"]
 
-        with NODE_SLOTS:
+        with LOOKUP_SLOTS:
             result = vbtc_v2_beacon_upload(sc_identifier, to_address, signature)
 
         if result.get("success"):
