@@ -456,7 +456,7 @@ class VbtcV2CeremonyExecuteView(GenericAPIView):
         }
         if len(signed) > 1:
             payload["RetrySessions"] = signed[1:]
-        return _vbtc_v2_proxy(execute_vbtc_v2_ceremony, payload, "Ceremony execution failed")
+        return _vbtc_v2_proxy(execute_vbtc_v2_ceremony, payload, "Ceremony execution failed", SEND_SLOTS)
 
 
 # A ceremony session's texts to sign, as Core names them: `<Name>Message`, with `<Name>Timestamp` beside it when the
