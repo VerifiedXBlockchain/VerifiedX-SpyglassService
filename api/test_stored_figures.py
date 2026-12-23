@@ -261,3 +261,13 @@ class BlockTransactionsTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"count": 0, "page": 1, "num_pages": 1, "results": []})
+
+
+class CurrentPriceTests(TestCase):
+    def test_the_price_call_has_a_timeout(self):
+        with mock.patch("api.price.views.requests.get") as get:
+            get.return_value.json.return_value = {"price": "0.5"}
+            response = self.client.get("/api/price/current/")
+
+        self.assertEqual((response.status_code, response.json()["price"]), (200, 0.5))
+        self.assertEqual(get.call_args.kwargs["timeout"], (3, 5))
