@@ -33,7 +33,7 @@ class ShopWalletApiTokenTests(TestCase):
         url = join_url(client.SHOP_BASE_URL, "scapi/scV1/GetLastKnownLocators/sc")
         with patch.object(client.requests, "get") as get:
             client._http.get(url)
-        get.assert_called_once_with(url, headers={"apitoken": "shop"})
+        get.assert_called_once_with(url, headers={"apitoken": "shop"}, timeout=client.NODE_TIMEOUT)
 
 
 class RawTransactionFeeDecimalsTests(TestCase):

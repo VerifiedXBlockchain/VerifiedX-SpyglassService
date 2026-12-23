@@ -2216,7 +2216,10 @@ class NodeApiTokenTests(TestCase):
         with patch.object(client.requests, "post") as post:
             client._http.post(url, json={"a": 1}, headers={"Content-Type": "application/json"})
         post.assert_called_once_with(
-            url, json={"a": 1}, headers={"apitoken": "secret", "Content-Type": "application/json"}
+            url,
+            json={"a": 1},
+            headers={"apitoken": "secret", "Content-Type": "application/json"},
+            timeout=client.NODE_TIMEOUT,
         )
 
     @override_settings(RBX_WALLET_API_TOKEN="")
