@@ -10,7 +10,7 @@ from typing import Tuple
 import rbx.client as client
 from api.raw.parsers import JSON_TEXT, TextKeepingJSONParser
 from api.raw.serializers import RawTransactionSerializer
-from api.slots import NODE_SLOTS, TRANSFER_SLOTS
+from api.slots import NODE_SLOTS, SEND_SLOTS, TRANSFER_SLOTS
 from rbx.raw_json import member_spans
 from project.utils.safe_fetch import FetchFailed, UnsafeUrl
 from rbx.exceptions import InvalidMintPayload, RBXException, UnsafeAssetFileName, UnsafeContractUid
@@ -30,6 +30,7 @@ class TransactionView(GenericAPIView):
     """
 
     serializer_class = RawTransactionSerializer
+    slots = NODE_SLOTS
     parser_classes = [
         TextKeepingJSONParser if parser is JSONParser else parser
         for parser in api_settings.DEFAULT_PARSER_CLASSES
@@ -53,7 +54,7 @@ class TransactionView(GenericAPIView):
             return Response({"detail": self.numeric_amount_detail}, status=status.HTTP_400_BAD_REQUEST)
 
         transaction = self._transaction_text(request)
-        with NODE_SLOTS:
+        with self.slots:
             data = self.process(transaction)
         if not data:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -99,6 +100,8 @@ class VerifyTransactionView(TransactionView):
 
 
 class SendTransactionView(TransactionView):
+    slots = SEND_SLOTS
+
     def process(self, transaction) -> Tuple[dict, int]:
         return client.tx_send(transaction)
 
@@ -278,7 +281,7 @@ class WithdrawVbtcView(GenericAPIView):
     def post(self, request, *args, **kwargs):
         data = request.data
 
-        with NODE_SLOTS:
+        with SEND_SLOTS:
             result = client.withdraw_btc(data)
 
         if result:

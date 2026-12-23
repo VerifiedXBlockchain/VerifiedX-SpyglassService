@@ -8,6 +8,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from api import exceptions
 from api.nft.serializers import NftSerializer, VerifyOwnershipSerializer
 from api.transaction.serializers import NftTransactionSerializer
+from api.slots import NODE_SLOTS
 from api.nft.querysets import ALL_NFTS_QUERYSET, NFTS_INCLUDING_BURNED_QUERYSET
 from rbx.models import Nft
 
@@ -132,6 +133,7 @@ class VerifyOwnershipView(GenericAPIView):
 
         signature = serializer.validated_data.get("signature")
 
-        verified = verify_nft_ownership(signature)
+        with NODE_SLOTS:
+            verified = verify_nft_ownership(signature)
 
         return Response({"verified": verified})

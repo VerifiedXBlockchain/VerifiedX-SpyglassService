@@ -23,7 +23,7 @@ from api.btc.serializers import (
 )
 from api.pagination import StandardPagination
 from api.prefetch import prefetch_nft_listings
-from api.slots import NODE_SLOTS
+from api.slots import LOOKUP_SLOTS, NODE_SLOTS, SEND_SLOTS
 from rbx.client import (
     get_default_vbtc_base64_image_data,
     get_vbtc_compile_data,
@@ -85,7 +85,7 @@ class BtcAddressView(GenericAPIView):
             return Response({"message": "offset must be an integer"}, status=400)
 
         try:
-            with NODE_SLOTS:
+            with LOOKUP_SLOTS:
                 data = BtcExplorerClient().get_address(address, offset)
         except BtcOffsetUnsupported as e:
             return Response({"message": str(e)}, status=400)
@@ -107,7 +107,7 @@ class VbtcCompileDataView(GenericAPIView):
         address = kwargs["address"]
 
         # Asked once: a client that wants to wait for the node asks again.
-        with NODE_SLOTS:
+        with LOOKUP_SLOTS:
             data = get_vbtc_compile_data(address)
         if data:
             return Response(data, status=200)
@@ -121,7 +121,7 @@ class VbtcDefaultImageView(GenericAPIView):
 
     def get(self, request, *args, **kwargs):
 
-        with NODE_SLOTS:
+        with LOOKUP_SLOTS:
             data = get_default_vbtc_base64_image_data()
         if data:
             return Response({"data": data}, status=200)
@@ -328,9 +328,9 @@ def _node_message(result):
     return result.get("Message") or None
 
 
-def _vbtc_v2_proxy(cli_func, payload, error_msg="Operation failed"):
+def _vbtc_v2_proxy(cli_func, payload, error_msg="Operation failed", slots=NODE_SLOTS):
     """Shared proxy helper — calls CLI, normalizes response."""
-    with NODE_SLOTS:
+    with slots:
         result = cli_func(payload) if payload is not None else cli_func()
     success = result.get("Success", False)
     if success:
@@ -419,7 +419,7 @@ class VbtcV2CeremonyExecuteView(GenericAPIView):
             "ShareDistributionSignature": request.data["share_distribution_signature"],
             "ShareDistributionTimestamp": request.data["share_distribution_timestamp"],
         }
-        return _vbtc_v2_proxy(execute_vbtc_v2_ceremony, payload, "Ceremony execution failed")
+        return _vbtc_v2_proxy(execute_vbtc_v2_ceremony, payload, "Ceremony execution failed", SEND_SLOTS)
 
     def _post_sessions(self, request):
         """Every text of every session signed, as `sessions` from the prepare response came back with signatures.
@@ -551,7 +551,7 @@ class VbtcV2CeremonyStatusView(GenericAPIView):
 
     def get(self, request, *args, **kwargs):
         ceremony_id = self.kwargs["ceremony_id"]
-        with NODE_SLOTS:
+        with SEND_SLOTS:
             result = get_vbtc_v2_ceremony_status(ceremony_id)
         success = result.get("Success", False)
 
@@ -616,7 +616,7 @@ class VbtcV2CreateContractSendView(GenericAPIView):
             "Signature": request.data["signature"],
             "PublicKey": request.data["public_key"],
         }
-        return _vbtc_v2_proxy(send_raw_create_contract_tx, payload, "Contract TX send failed")
+        return _vbtc_v2_proxy(send_raw_create_contract_tx, payload, "Contract TX send failed", SEND_SLOTS)
 
 
 # --- Transfer ---
@@ -650,7 +650,7 @@ class VbtcV2TransferSendView(GenericAPIView):
             "Signature": request.data["signature"],
             "PublicKey": request.data["public_key"],
         }
-        return _vbtc_v2_proxy(send_raw_transfer_vbtc_tx, payload, "Transfer TX send failed")
+        return _vbtc_v2_proxy(send_raw_transfer_vbtc_tx, payload, "Transfer TX send failed", SEND_SLOTS)
 
 
 # --- Withdrawal Request ---
@@ -743,7 +743,7 @@ class VbtcV2WithdrawRequestSendView(GenericAPIView):
             "Signature": request.data["signature"],
             "PublicKey": request.data["public_key"],
         }
-        return _vbtc_v2_proxy(send_raw_request_withdrawal_tx, payload, "Withdrawal request TX send failed")
+        return _vbtc_v2_proxy(send_raw_request_withdrawal_tx, payload, "Withdrawal request TX send failed", SEND_SLOTS)
 
 
 # --- Withdrawal Complete (FROST) ---
@@ -1076,7 +1076,7 @@ class VbtcV2WithdrawCompleteTxSendView(GenericAPIView):
             "Signature": request.data["signature"],
             "PublicKey": request.data["public_key"],
         }
-        return _vbtc_v2_proxy(send_raw_complete_withdrawal_tx, payload, "Withdrawal complete TX send failed")
+        return _vbtc_v2_proxy(send_raw_complete_withdrawal_tx, payload, "Withdrawal complete TX send failed", SEND_SLOTS)
 
 
 # --- Withdrawal Cancel ---
@@ -1109,7 +1109,7 @@ class VbtcV2WithdrawCancelSendView(GenericAPIView):
             "Signature": request.data["signature"],
             "PublicKey": request.data["public_key"],
         }
-        return _vbtc_v2_proxy(send_raw_cancel_withdrawal_tx, payload, "Cancel TX send failed")
+        return _vbtc_v2_proxy(send_raw_cancel_withdrawal_tx, payload, "Cancel TX send failed", SEND_SLOTS)
 
 
 # --- Ownership Transfer ---
@@ -1170,7 +1170,7 @@ class BtcBroadcastView(GenericAPIView):
             )
 
         client = BtcClient()
-        with NODE_SLOTS:
+        with SEND_SLOTS:
             result = client.broadcast_transaction(raw_tx_hex)
 
         if result.get("success"):
