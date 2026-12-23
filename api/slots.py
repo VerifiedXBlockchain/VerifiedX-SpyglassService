@@ -32,13 +32,14 @@ class Slots:
 # Files: mint downloads and media uploads.
 TRANSFER_SLOTS = Slots(2, retry_after=10)
 # What hands over something signed, and a vault ceremony in progress. Also the
-# timestamp, nonce, fee, hash and verify calls that come before every ordinary
-# send: one send makes them in turn, so it never holds more than one slot, and
-# the node answers each from its own state.
-SEND_SLOTS = Slots(3)
+# timestamp, nonce, fee, hash, signature and verify calls that come before
+# every ordinary send: one send makes them in turn, so it never holds more than
+# one slot, and the node answers each from its own state. Signing in checks a
+# signature too.
+SEND_SLOTS = Slots(5)
 # Answers the node or this service waits for from another machine: Bitcoin
 # explorers, arbiters, beacons.
 LOOKUP_SLOTS = Slots(2)
-# Every other node call: signature checks, NFT data, and the vBTC preparations,
-# which can take the node many seconds.
+# Every other node call: NFT data and the vBTC preparations, which can take the
+# node many seconds.
 NODE_SLOTS = Slots(3)

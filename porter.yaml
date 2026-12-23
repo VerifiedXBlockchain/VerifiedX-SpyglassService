@@ -6,7 +6,7 @@ services:
     # Threads are not cut off after 30 seconds as sync workers were, so Postgres
     # ends a web query by then. No keep-alive: the ingress would reuse a
     # connection that gunicorn is closing. More threads than api/slots.py has slots.
-    run: "env PGOPTIONS=-cstatement_timeout=28000 gunicorn --worker-class gthread --workers 3 --threads 12 --keep-alive 0 project.wsgi --log-file -"
+    run: "env PGOPTIONS=-cstatement_timeout=28000 gunicorn --worker-class gthread --workers 3 --threads 14 --keep-alive 0 project.wsgi --log-file -"
   - name: default-worker
     type: worker
     run: "celery --app=project worker --queues=default --hostname=default_worker@%h --without-heartbeat --without-gossip --without-mingle --loglevel=DEBUG"

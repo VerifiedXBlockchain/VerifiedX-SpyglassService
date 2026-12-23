@@ -428,11 +428,13 @@ class BusyViewTests(TestCase):
     COMPLETE = {key: "x" for key in ("sc_identifier", "withdrawal_request_hash", "owner_address")}
     # The slots, how many there are, and the routes that take one (a body: POST).
     ROUTES = [
-        (SEND_SLOTS, 3, [
+        (SEND_SLOTS, 5, [
             ("/api/raw/timestamp/", {}),
             ("/api/raw/nonce/xA/", {}),
             ("/api/raw/fee/", TRANSACTION),
             ("/api/raw/hash/", TRANSACTION),
+            ("/api/raw/validate-signature/m/xA/sig/", {}),
+            ("/api/auth/sign-token/", {"message": "a" * 32, "address": "xA", "signature": "s"}),
             ("/api/raw/verify/", TRANSACTION),
             ("/api/raw/send/", TRANSACTION),
             ("/api/raw/withdraw-vbtc/", {}),
@@ -459,7 +461,6 @@ class BusyViewTests(TestCase):
             ("/api/btc/vbtc-v2/ceremony/prepare/", {"owner_address": "xA"}),
             ("/api/btc/vbtc-v2/withdraw/complete/prepare/", COMPLETE),
             ("/api/nft/verify-ownership/", {"signature": "s"}),
-            ("/api/auth/sign-token/", {"message": "a" * 32, "address": "xA", "signature": "s"}),
         ]),
     ]
     MINT = {"Name": "x", "SmartContractAsset": {"Name": "a.png", "Location": "http://127.0.0.1:9/a.png"}}

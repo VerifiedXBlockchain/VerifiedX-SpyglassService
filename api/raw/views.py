@@ -74,7 +74,7 @@ class RetrieveAddressNonceView(GenericAPIView):
 
 class ValidateSignatureView(GenericAPIView):
     def post(self, request, *args, **kwargs):
-        with NODE_SLOTS:
+        with SEND_SLOTS:
             is_valid = client.validate_signature(
                 kwargs["message"], kwargs["address"], kwargs["signature"]
             )
