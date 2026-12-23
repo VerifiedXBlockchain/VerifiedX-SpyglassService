@@ -10,7 +10,7 @@ from typing import Tuple
 import rbx.client as client
 from api.raw.parsers import JSON_TEXT, TextKeepingJSONParser
 from api.raw.serializers import RawTransactionSerializer
-from api.slots import NODE_SLOTS, SEND_SLOTS, TRANSFER_SLOTS
+from api.slots import LOOKUP_SLOTS, NODE_SLOTS, SEND_SLOTS, TRANSFER_SLOTS
 from rbx.raw_json import member_spans
 from project.utils.safe_fetch import FetchFailed, UnsafeUrl
 from rbx.exceptions import InvalidMintPayload, RBXException, UnsafeAssetFileName, UnsafeContractUid
@@ -30,7 +30,6 @@ class TransactionView(GenericAPIView):
     """
 
     serializer_class = RawTransactionSerializer
-    slots = NODE_SLOTS
     parser_classes = [
         TextKeepingJSONParser if parser is JSONParser else parser
         for parser in api_settings.DEFAULT_PARSER_CLASSES
@@ -54,7 +53,7 @@ class TransactionView(GenericAPIView):
             return Response({"detail": self.numeric_amount_detail}, status=status.HTTP_400_BAD_REQUEST)
 
         transaction = self._transaction_text(request)
-        with self.slots:
+        with SEND_SLOTS:
             data = self.process(transaction)
         if not data:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -100,15 +99,13 @@ class VerifyTransactionView(TransactionView):
 
 
 class SendTransactionView(TransactionView):
-    slots = SEND_SLOTS
-
     def process(self, transaction) -> Tuple[dict, int]:
         return client.tx_send(transaction)
 
 
 class RetrieveTimestampView(GenericAPIView):
     def post(self, request, *args, **kwargs):
-        with NODE_SLOTS:
+        with SEND_SLOTS:
             data = client.get_timestamp()
         if not data:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -117,7 +114,7 @@ class RetrieveTimestampView(GenericAPIView):
 
 class RetrieveAddressNonceView(GenericAPIView):
     def post(self, request, *args, **kwargs):
-        with NODE_SLOTS:
+        with SEND_SLOTS:
             data = client.get_address_nonce(kwargs["address"])
         if data is None:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -228,7 +225,7 @@ class LocatorsView(GenericAPIView):
 class BeaconUploadRequestView(GenericAPIView):
     def get(self, request, *args, **kwargs):
 
-        with NODE_SLOTS:
+        with LOOKUP_SLOTS:
             locator = client.beacon_upload_request(
                 id=kwargs["id"],
                 to_address=kwargs["to_address"],
@@ -252,7 +249,7 @@ class BeaconAssetsView(GenericAPIView):
         sc_id = kwargs["id"]
 
         try:
-            with NODE_SLOTS:
+            with LOOKUP_SLOTS:
                 success, answer = client.get_beacon_assets(
                     id=sc_id,
                     locators=kwargs["locators"],

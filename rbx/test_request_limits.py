@@ -396,6 +396,11 @@ class BusyViewTests(TestCase):
     # The slots, how many there are, and the routes that take one (a body: POST).
     ROUTES = [
         (SEND_SLOTS, 3, [
+            ("/api/raw/timestamp/", {}),
+            ("/api/raw/nonce/xA/", {}),
+            ("/api/raw/fee/", TRANSACTION),
+            ("/api/raw/hash/", TRANSACTION),
+            ("/api/raw/verify/", TRANSACTION),
             ("/api/raw/send/", TRANSACTION),
             ("/api/raw/withdraw-vbtc/", {}),
             ("/api/btc/broadcast/", {"raw_tx_hex": "00"}),
@@ -412,10 +417,11 @@ class BusyViewTests(TestCase):
             ("/api/btc/vbtc-compile-data/xA/", None),
             ("/api/btc/vbtc-image-data/", None),
             ("/api/galxe/verify/", {"address": "bc1qbusy"}),
+            ("/api/raw/beacon/upload/sc:1/xB/sig/", None),
+            ("/api/raw/beacon-assets/sc:1/loc/xA/sig/", None),
+            ("/api/btc/vbtc-v2/beacon-upload/sc:1/xB/sig/", None),
         ]),
         (NODE_SLOTS, 3, [
-            ("/api/raw/timestamp/", {}),
-            ("/api/raw/verify/", TRANSACTION),
             ("/api/raw/locators/sc:1/", None),
             ("/api/btc/vbtc-v2/ceremony/prepare/", {"owner_address": "xA"}),
             ("/api/btc/vbtc-v2/withdraw/complete/prepare/", COMPLETE),
