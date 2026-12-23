@@ -71,10 +71,10 @@ class TransactionListView(ListModelMixin, TransactionView):
 class TransactionBlockListView(ListModelMixin, TransactionView):
     def get_queryset(self):
         height = self.kwargs.get("height", None)
-        if not height:
-            return []
+        if height is None:
+            return Transaction.objects.none()
 
-        return Transaction.objects.filter(height=height)
+        return Transaction.objects.filter(block_id=height)
 
     def get(self, request, *args, **kwargs):
         return self.list(request, *args, **kwargs)
