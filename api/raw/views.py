@@ -7,7 +7,7 @@ from typing import Tuple
 
 import rbx.client as client
 from api.raw.serializers import RawTransactionSerializer
-from api.slots import NODE_SLOTS, TRANSFER_SLOTS
+from api.slots import NODE_SLOTS, SEND_SLOTS, TRANSFER_SLOTS
 from project.utils.safe_fetch import FetchFailed, UnsafeUrl
 from rbx.exceptions import InvalidMintPayload, RBXException, UnsafeAssetFileName, UnsafeContractUid
 from shop.tasks import remote_nft_media_to_urls
@@ -15,6 +15,7 @@ from shop.tasks import remote_nft_media_to_urls
 
 class TransactionView(GenericAPIView):
     serializer_class = RawTransactionSerializer
+    slots = NODE_SLOTS
 
     def process(self, transaction) -> Tuple[dict, int]:
         raise NotImplemented()
@@ -23,7 +24,7 @@ class TransactionView(GenericAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         transaction = serializer.validated_data.get("transaction")
-        with NODE_SLOTS:
+        with self.slots:
             data = self.process(transaction)
         if not data:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -50,6 +51,8 @@ class VerifyTransactionView(TransactionView):
 
 
 class SendTransactionView(TransactionView):
+    slots = SEND_SLOTS
+
     def process(self, transaction) -> Tuple[dict, int]:
         return client.tx_send(transaction)
 
@@ -229,7 +232,7 @@ class WithdrawVbtcView(GenericAPIView):
     def post(self, request, *args, **kwargs):
         data = request.data
 
-        with NODE_SLOTS:
+        with SEND_SLOTS:
             result = client.withdraw_btc(data)
 
         if result:

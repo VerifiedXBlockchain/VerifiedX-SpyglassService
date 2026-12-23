@@ -24,7 +24,16 @@ class Slots:
         self._free.release()
 
 
-# Apart, so that slow file transfers never keep a wallet from sending. Take a
-# slot around the slow call only, after the request's body has been read.
+# Apart, so that one kind of slow work never keeps a wallet from another.
+# Together they stay below the threads of a web process, which leaves room for
+# the requests that need none. Take a slot around the slow call only, after
+# the request's body has been read.
+#
+# Files: mint downloads and media uploads.
 TRANSFER_SLOTS = Slots(2, retry_after=10)
-NODE_SLOTS = Slots(4)
+# What hands over something signed, and a vault ceremony in progress.
+SEND_SLOTS = Slots(3)
+# Answers that come from others: Bitcoin explorers, arbiters.
+LOOKUP_SLOTS = Slots(2)
+# Every other node call.
+NODE_SLOTS = Slots(3)
