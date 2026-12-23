@@ -402,6 +402,35 @@ class SlotsTests(SimpleTestCase):
             with self.assertRaises(Throttled):
                 slots.__enter__()
 
+    def test_a_short_queue_waits_and_the_rest_are_refused(self):
+        slots, answers = Slots(1, queue=2, wait=5), []
+
+        def work():
+            try:
+                with slots:
+                    answers.append("served")
+            except Throttled:
+                answers.append("refused")
+
+        threads = [threading.Thread(target=work) for _ in range(6)]
+        with slots:
+            [t.start() for t in threads]
+            deadline = time.monotonic() + 3
+            while len(answers) < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(answers, ["refused"] * 4)
+        [t.join() for t in threads]
+        self.assertEqual(sorted(answers), ["refused"] * 4 + ["served"] * 2)
+
+    def test_a_wait_that_ends_in_vain_gives_its_place_back(self):
+        slots = Slots(1, queue=1, wait=0.01)
+        with slots:
+            for _ in range(4):
+                with self.assertRaises(Throttled):
+                    slots.__enter__()
+        with slots:
+            pass
+
     def test_an_error_gives_the_slot_back(self):
         slots = Slots(1)
         for _ in range(3):
@@ -468,6 +497,9 @@ class BusyViewTests(TestCase):
     def setUp(self):
         cache.clear()
         self.addCleanup(cache.clear)
+        no_wait = patch.object(SEND_SLOTS, "_wait", 0)
+        no_wait.start()
+        self.addCleanup(no_wait.stop)
 
     def fill(self, slots, count):
         stack = ExitStack()
