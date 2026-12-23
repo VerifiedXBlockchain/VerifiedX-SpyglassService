@@ -18,7 +18,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from rest_framework.exceptions import Throttled
 
 from api.media.views import S3_CONFIG
-from api.slots import NODE_SLOTS, TRANSFER_SLOTS, Slots
+from api.slots import LOOKUP_SLOTS, NODE_SLOTS, SEND_SLOTS, TRANSFER_SLOTS, Slots
 from project.utils import safe_fetch
 from project.utils.safe_fetch import FetchFailed, fetch_budget, fetch_to_file
 from rbx import client
@@ -121,9 +121,69 @@ class ClientTimeoutTests(SimpleTestCase):
                 patch.object(client.requests, "post", side_effect=requests.ReadTimeout("read timed out")):
             sent = client.send_raw_transfer_vbtc_tx({})
             prepared = client.get_raw_transfer_vbtc_tx({})
-        self.assertIn("may still have been sent", sent["Message"])
+        self.assertIn(self.UNKNOWN, sent["Message"])
         self.assertTrue(sent["Unreachable"])
         self.assertEqual(prepared, {"Success": False, "Message": "read timed out", "Unreachable": True})
+
+    UNKNOWN = "may still have been sent"
+
+    def _send(self, talk=None):
+        port = 1
+        if talk:
+            server = _Server(talk)
+            self.addCleanup(server.close)
+            port = server.port
+        post = requests.post
+        with self.assertLogs(level="ERROR"), \
+                patch.object(client, "BASE_URL", f"http://127.0.0.1:{port}"), \
+                patch.object(client.requests, "post", lambda url, timeout, **kw: post(url, timeout=0.2, **kw)):
+            return client.send_raw_transfer_vbtc_tx({"Hash": "h"})["Message"]
+
+    def test_a_send_that_may_have_arrived_says_so(self):
+        def answer(status, body, length=None):
+            head = f"HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {length or len(body)}\r\n\r\n"
+            return lambda connection: connection.sendall(head.encode() + body) or connection.shutdown(socket.SHUT_RDWR)
+
+        def stall(connection):
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{")
+            time.sleep(1)
+
+        for name, talk in {
+            "dropped": lambda connection: connection.shutdown(socket.SHUT_RDWR),
+            "no answer": lambda connection: time.sleep(1),
+            "stalled body": stall,
+            "cut body": answer(200, b"{", length=50),
+            "bad gateway": answer(502, b"<html>"),
+            "gateway timeout": answer(504, b""),
+            "not JSON": answer(200, b"<html>"),
+            "not an object": answer(200, b'"ok"'),
+        }.items():
+            with self.subTest(name):
+                self.assertIn(self.UNKNOWN, self._send(talk))
+        refusal = b'{"Success": false, "Message": "Nonce too low"}'
+        self.assertEqual(self._send(answer(200, refusal)), "Nonce too low")
+        self.assertEqual(self._send(answer(403, b"")), "HTTP 403")
+
+    def test_a_send_that_never_left_does_not(self):
+        self.assertNotIn(self.UNKNOWN, self._send())  # nothing listens on port 1
+        with self.assertLogs(level="ERROR"), \
+                patch.object(client.requests, "post", side_effect=requests.ConnectTimeout("slow")):
+            self.assertEqual(client.send_raw_transfer_vbtc_tx({})["Message"], "slow")
+
+    def test_a_shop_that_does_not_answer_is_not_connected(self):
+        with patch.object(client.time, "sleep"), \
+                patch.object(client, "is_already_connected_to_shop", return_value=False), \
+                patch.object(client, "ping_check", return_value=True), \
+                patch.object(client.requests, "get") as get:
+            get.side_effect = requests.ReadTimeout("slow")
+            self.assertEqual(client.connect_to_shop("vfx://slow", 1, 1), (False, True))
+            get.reset_mock()
+            get.side_effect = [requests.ReadTimeout("slow"), MagicMock(text="true")]
+            self.assertEqual(client.connect_to_shop("vfx://slow"), (True, True))
+            self.assertEqual(get.call_count, 2)
+            get.side_effect = requests.ConnectionError("down")
+            with self.assertRaises(requests.ConnectionError):
+                client.connect_to_shop("vfx://slow")
 
 
 class _Server:
@@ -334,13 +394,49 @@ class SlotsTests(SimpleTestCase):
 
 class BusyViewTests(TestCase):
     SIGNED = {"hash": "h", "signature": "s", "public_key": "p"}
-    WITHDRAWAL = {"sc_identifier": "sc:1", "owner_address": "x", "withdrawal_request_hash": "h"}
     TRANSACTION = {
         "transaction": {
             "Hash": "h", "ToAddress": "b", "FromAddress": "a", "Amount": 1, "Nonce": 0, "Fee": 1,
             "Timestamp": 1, "TransactionType": 0,
         }
     }
+    CEREMONY = {
+        key: "x" for key in (
+            "ceremony_id", "session_id", "owner_address", "start_signature", "start_timestamp",
+            "share_distribution_signature", "share_distribution_timestamp",
+        )
+    }
+    COMPLETE = {key: "x" for key in ("sc_identifier", "withdrawal_request_hash", "owner_address")}
+    # The slots, how many there are, and the routes that take one (a body: POST).
+    ROUTES = [
+        (SEND_SLOTS, 3, [
+            ("/api/raw/send/", TRANSACTION),
+            ("/api/raw/withdraw-vbtc/", {}),
+            ("/api/btc/broadcast/", {"raw_tx_hex": "00"}),
+            ("/api/btc/vbtc-v2/ceremony/c1/", None),
+            ("/api/btc/vbtc-v2/ceremony/execute/", CEREMONY),
+            ("/api/btc/vbtc-v2/create/send/", SIGNED),
+            ("/api/btc/vbtc-v2/transfer/send/", SIGNED),
+            ("/api/btc/vbtc-v2/withdraw/request/send/", SIGNED),
+            ("/api/btc/vbtc-v2/withdraw/complete/tx/send/", SIGNED),
+            ("/api/btc/vbtc-v2/withdraw/cancel/send/", SIGNED),
+        ]),
+        (LOOKUP_SLOTS, 2, [
+            ("/api/btc/address/bc1qbusy/", None),
+            ("/api/btc/vbtc-compile-data/xA/", None),
+            ("/api/btc/vbtc-image-data/", None),
+            ("/api/galxe/verify/", {"address": "bc1qbusy"}),
+        ]),
+        (NODE_SLOTS, 3, [
+            ("/api/raw/timestamp/", {}),
+            ("/api/raw/verify/", TRANSACTION),
+            ("/api/raw/locators/sc:1/", None),
+            ("/api/btc/vbtc-v2/ceremony/prepare/", {"owner_address": "xA"}),
+            ("/api/btc/vbtc-v2/withdraw/complete/prepare/", COMPLETE),
+            ("/api/nft/verify-ownership/", {"signature": "s"}),
+            ("/api/auth/sign-token/", {"message": "a" * 32, "address": "xA", "signature": "s"}),
+        ]),
+    ]
     MINT = {"Name": "x", "SmartContractAsset": {"Name": "a.png", "Location": "http://127.0.0.1:9/a.png"}}
 
     def setUp(self):
@@ -362,27 +458,31 @@ class BusyViewTests(TestCase):
         return self.client.post(url, body or {}, content_type="application/json")
 
     def test_node_routes_answer_429_when_their_slots_are_taken(self):
-        self.fill(NODE_SLOTS, 4)
-        with patch.object(client.requests, "get") as get, patch.object(client.requests, "post") as post:
-            for url in (
-                "/api/btc/address/bc1qbusy/",
-                "/api/btc/vbtc-compile-data/xA/",
-                "/api/btc/vbtc-image-data/",
-                "/api/btc/vbtc-v2/ceremony/c1/",
-            ):
-                with self.subTest(url):
-                    self.assert_busy(self.client.get(url))
-            for url, body in (
-                ("/api/raw/timestamp/", None),
-                ("/api/raw/send/", self.TRANSACTION),
-                ("/api/btc/vbtc-v2/ceremony/prepare/", {"owner_address": "xA"}),
-                ("/api/btc/vbtc-v2/transfer/send/", self.SIGNED),
-                ("/api/btc/broadcast/", {"raw_tx_hex": "00"}),
-            ):
-                with self.subTest(url):
-                    self.assert_busy(self._post(url, body))
-        get.assert_not_called()
-        post.assert_not_called()
+        for slots, size, routes in self.ROUTES:
+            stack = ExitStack()
+            for _ in range(size):
+                stack.enter_context(slots)
+            with stack, patch.object(client.requests, "get") as get, patch.object(client.requests, "post") as post:
+                for url, body in routes:
+                    with self.subTest(url):
+                        self.assert_busy(self.client.get(url) if body is None else self._post(url, body))
+            get.assert_not_called()
+            post.assert_not_called()
+
+    def test_each_kind_leaves_the_others_alone(self):
+        self.client.raise_request_exception = False
+        for full, size, _ in self.ROUTES + [(TRANSFER_SLOTS, 2, [])]:
+            stack = ExitStack()
+            for _ in range(size):
+                stack.enter_context(full)
+            answer = MagicMock(status_code=200, text="", json=lambda: {"Success": False, "Message": "no"})
+            with stack, patch.object(client.requests, "get", return_value=answer), \
+                    patch.object(client.requests, "post", return_value=answer):
+                for slots, _, routes in self.ROUTES:
+                    for url, body in routes if slots is not full else ():
+                        with self.subTest(url):
+                            response = self.client.get(url) if body is None else self._post(url, body)
+                            self.assertNotEqual(response.status_code, 429)
 
     def test_transfers_leave_node_routes_alone(self):
         self.fill(TRANSFER_SLOTS, 2)
@@ -392,14 +492,14 @@ class BusyViewTests(TestCase):
 
     def test_a_watched_vault_answers_with_its_stored_figure_when_busy(self):
         make_token(sc_identifier="sc:busy")
-        self.fill(NODE_SLOTS, 4)
+        self.fill(NODE_SLOTS, 3)
         with patch.object(client.requests, "get") as get, \
                 patch("rbx.models.VbtcV2Token.is_watched", new_callable=PropertyMock, return_value=True):
             self.assertEqual(self.client.get("/api/btc/vbtc-v2/detail/sc:busy/").status_code, 200)
         get.assert_not_called()
 
     def test_workers_do_not_need_a_slot(self):
-        self.fill(NODE_SLOTS, 4)
+        self.fill(NODE_SLOTS, 3)
         with patch.object(client.requests, "get", return_value=MagicMock(status_code=200, json=lambda: {"a": 1})):
             self.assertEqual(client.get_topics(), {"a": 1})
 
@@ -416,7 +516,8 @@ class BusyViewTests(TestCase):
     @override_settings(AWS_ACCESS_KEY="a", AWS_SECRET_KEY="b", AWS_BUCKET_NFT_ASSETS="bucket")
     def test_uploads_share_the_transfer_slots(self):
         upload = lambda: self.client.post("/api/media/", {"file": SimpleUploadedFile("a.png", b"png")})
-        with patch("api.media.views.boto3.client") as s3:
+        with patch("api.media.views.boto3.session.Session") as session:
+            s3 = session.return_value.client
             self.assertEqual(upload().status_code, 200)
             self.fill(TRANSFER_SLOTS, 2)
             self.assert_busy(upload())
