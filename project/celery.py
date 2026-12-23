@@ -29,10 +29,10 @@ def setup_periodic_tasks(sender, **kwargs):
         10, refresh_network_metrics.s(), name="Refresh Network Metrics", expires=60
     )
     sender.add_periodic_task(
-        20, refresh_circulation.s(), name="Refresh Circulation", expires=60
+        30, refresh_circulation.s(), name="Refresh Circulation", expires=60
     )
     sender.add_periodic_task(
-        50, refresh_stats.s(), name="Refresh Stats", expires=60
+        300, refresh_stats.s(), name="Refresh Stats", expires=60
     )
     sender.add_periodic_task(
         60, refresh_cli_version.s(), name="Refresh CLI Version", expires=60
