@@ -57,8 +57,11 @@ def network_metrics() -> Optional[NetworkMetrics]:
 def get_client_ip_address(request):
     req_headers = request.META
     x_forwarded_for_value = req_headers.get("HTTP_X_FORWARDED_FOR")
-    if x_forwarded_for_value:
-        ip_addr = x_forwarded_for_value.split(",")[-1].strip()
+    if x_forwarded_for_value and settings.NUM_PROXIES:
+        # The address the outermost of our own proxies saw. What stands before
+        # it was written by the caller.
+        hops = x_forwarded_for_value.split(",")
+        ip_addr = hops[-min(settings.NUM_PROXIES, len(hops))].strip()
     else:
         ip_addr = req_headers.get("REMOTE_ADDR")
     return ip_addr
