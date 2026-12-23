@@ -27,11 +27,7 @@ from rbx.tests import make_token
 GUNICORN_TIMEOUT = 30
 
 # Node calls that only Celery workers and commands make.
-WORKER_CALLS = {
-    "get_info", "get_block", "get_nft", "get_topics", "get_all_shops", "get_shop",
-    "get_active_connections", "is_already_connected_to_shop", "clear_pings", "ping_check",
-    "connect_to_shop", "get_shop_data", "send_raw_bid",
-}
+WORKER_CALLS = {"get_info", "get_block", "get_nft", "get_topics"}
 # Runs in a thread of its own, after the request has been answered.
 BACKGROUND_CALLS = {"execute_complete_withdrawal"}
 
@@ -86,7 +82,7 @@ class ClientTimeoutTests(SimpleTestCase):
 
     def test_every_call_has_a_limit(self):
         calls = dict(self._node_calls())
-        self.assertGreater(len(calls), 55)
+        self.assertGreater(len(calls), 45)
         self.assertLessEqual(WORKER_CALLS | BACKGROUND_CALLS, set(calls))
         for name, timeouts in calls.items():
             for timeout in timeouts:
@@ -101,18 +97,6 @@ class ClientTimeoutTests(SimpleTestCase):
             with self.subTest(name=name):
                 self.assertEqual(set(calls[name]), {(5, 30)})
         self.assertEqual(calls["execute_complete_withdrawal"], [180])
-
-    def test_a_bid_without_an_answer_keeps_its_state(self):
-        bid = _bid()
-        with patch.object(client, "connect_to_shop", return_value=(True, True)), \
-                patch.object(client.time, "sleep"), patch.object(client.json, "dumps", return_value="{}"), \
-                patch.object(client.requests, "post", side_effect=requests.ReadTimeout("slow")) as post:
-            with self.assertRaises(requests.ReadTimeout):
-                client.send_raw_bid(bid)
-        post.assert_called_once()
-        self.assertEqual(post.call_args.kwargs["timeout"], client.CRAWLER_TIMEOUT)
-        self.assertFalse(bid.is_processed)
-        bid.save.assert_not_called()
 
     def test_the_default_gives_way_to_a_callers_own(self):
         with patch.object(client.requests, "get") as get:

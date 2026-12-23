@@ -102,10 +102,6 @@ NODE_LONG_TIMEOUT = (3, 25)
 # the files left of it, and at least MINT_NODE_MIN_SECONDS.
 MINT_SECONDS = 28
 MINT_NODE_MIN_SECONDS = 5
-# Crawler calls run on the default worker only, where nothing kills a slow
-# one: long enough for a shop to be reached, short enough that a node which
-# never answers gives the worker back.
-CRAWLER_TIMEOUT = (5, 30)
 # (connect, read) timeout for CLI calls on the sync path. These run inline on
 # the concurrency-1 blocks worker, so an unbounded call there stops block sync
 # for as long as the CLI holds the socket open. The read half is generous
