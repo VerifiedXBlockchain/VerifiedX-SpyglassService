@@ -23,6 +23,8 @@ CACHES = {
         "LOCATION": f"{REDIS_CACHE_URL}/{index}",
         "OPTIONS": {
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            "SOCKET_CONNECT_TIMEOUT": 3,
+            "SOCKET_TIMEOUT": 5,
             "CONNECTION_POOL_KWARGS": {"ssl_cert_reqs": False} if REDIS_USE_SSL else {},
         },
         "KEY_PREFIX": ENV.str("CACHE_KEY_PREFIX", default=""),
