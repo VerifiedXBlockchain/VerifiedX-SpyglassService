@@ -6,8 +6,12 @@ address it checked. A DNS answer cannot change between the check and the
 connect.
 """
 
+import contextlib
 import ipaddress
+import queue
 import socket
+import threading
+import time
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -19,6 +23,9 @@ from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, ReadTime
 CONNECT_TIMEOUT = 10
 READ_TIMEOUT = 30
 MAX_REDIRECTS = 5
+# Everything one caller fetches together: looking hosts up, connecting, TLS,
+# redirects and all files. READ_TIMEOUT only bounds a single read.
+TOTAL_TIMEOUT = 20
 # The size UploadAssetView accepts (api/media/views.py MAX_FILE_SIZE, 150 MiB).
 MAX_FETCH_BYTES = 157286400
 CHUNK_SIZE = 64 * 1024
@@ -41,6 +48,96 @@ class UnsafeUrl(FetchError):
 
 class FetchFailed(FetchError):
     """The URL was allowed but could not be fetched."""
+
+
+class _Budget:
+    """The time left for one or more fetches. When it runs out, a timer shuts
+    the open connection, whatever it is waiting for."""
+
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+        self._ends = time.monotonic() + seconds
+        self._lock = threading.Lock()
+        self._sockets = []
+        self._timer = threading.Timer(seconds, self._shut)
+        self._timer.daemon = True
+        self._timer.start()
+
+    @property
+    def remaining(self) -> float:
+        return max(0.0, self._ends - time.monotonic())
+
+    def check(self) -> None:
+        if not self.remaining:
+            raise FetchFailed("timeout", f"The files took longer than {self.seconds} seconds.")
+
+    def watch(self, sock) -> None:
+        # A second handle on the same connection: TLS takes over the first.
+        with self._lock:
+            self._sockets.append(sock.dup())
+
+    def _shut(self) -> None:
+        with self._lock:
+            for sock in self._sockets:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def forget(self) -> None:
+        with self._lock:
+            for sock in self._sockets:
+                sock.close()
+            self._sockets.clear()
+
+    def close(self) -> None:
+        self._timer.cancel()
+        self.forget()
+
+
+_active = threading.local()
+
+
+def active_budget():
+    """The fetch_budget this thread is in, or None."""
+    return getattr(_active, "budget", None)
+
+
+@contextlib.contextmanager
+def fetch_budget(seconds: float = None):
+    """One time limit (TOTAL_TIMEOUT) for every transfer in the block."""
+    outer = active_budget()
+    _active.budget = budget = _Budget(TOTAL_TIMEOUT if seconds is None else seconds)
+    try:
+        yield budget
+    finally:
+        _active.budget = outer
+        budget.close()
+
+
+def _getaddrinfo(host: str, port: int):
+    budget = active_budget()
+    if budget is None:
+        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+
+    # A lookup cannot be interrupted, so it runs aside and is left behind
+    # when the time is up; the resolver's own timeout ends it.
+    answers = queue.SimpleQueue()
+
+    def look_up():
+        try:
+            answers.put((socket.getaddrinfo(host, port, type=socket.SOCK_STREAM), None))
+        except Exception as e:
+            answers.put((None, e))
+
+    threading.Thread(target=look_up, daemon=True).start()
+    try:
+        infos, error = answers.get(timeout=budget.remaining)
+    except queue.Empty:
+        raise FetchFailed("timeout", f"Timed out resolving host {host!r}.")
+    if error is not None:
+        raise error
+    return infos
 
 
 def _embedded_ipv4(ip):
@@ -69,7 +166,7 @@ def is_public_address(address: str) -> bool:
 def resolve_public(host: str, port: int) -> list:
     """Every address `host` resolves to, or UnsafeUrl when any of them is not public."""
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        infos = _getaddrinfo(host, port)
     except socket.gaierror as e:
         raise FetchFailed("unresolvable", f"Could not resolve host {host!r}: {e}")
     if not infos:
@@ -86,16 +183,30 @@ def resolve_public(host: str, port: int) -> list:
 class _PublicConnectionMixin:
     def _new_conn(self):
         infos = resolve_public(self._dns_host, self.port)
+        budget = active_budget()
         last_error = None
         for family, socktype, proto, _canon, sockaddr in infos:
+            if budget is not None:
+                budget.check()
             sock = socket.socket(family, socktype, proto)
             try:
                 for option in self.socket_options or ():
                     sock.setsockopt(*option)
                 if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
                     sock.settimeout(self.timeout)
+                if budget is None:
+                    sock.connect(sockaddr)
+                    return sock
+                budget.watch(sock)
+                timeout = sock.gettimeout()
+                left = max(budget.remaining, 0.001)
+                sock.settimeout(left if timeout is None else min(timeout, left))
                 sock.connect(sockaddr)
-                return sock
+                sock.settimeout(timeout)
+                if budget.remaining:
+                    return sock
+                # The timer may have run before there was a connection to shut.
+                raise socket.timeout("timed out")
             except OSError as e:
                 sock.close()
                 last_error = e
@@ -168,7 +279,27 @@ def fetch_to_file(url: str, file, max_bytes: int = MAX_FETCH_BYTES) -> int:
 
     Raises UnsafeUrl when the URL, a redirect or the size is refused, and
     FetchFailed when the host cannot be reached, times out or answers an error.
+    Outside a fetch_budget block the call gets TOTAL_TIMEOUT for itself.
     """
+    budget = active_budget()
+    if budget is None:
+        with fetch_budget():
+            return fetch_to_file(url, file, max_bytes)
+
+    budget.check()
+    try:
+        written = _fetch(url, file, max_bytes)
+    except FetchFailed:
+        budget.check()
+        raise
+    finally:
+        budget.forget()
+    # A body without a declared length ends the same way when it is cut off.
+    budget.check()
+    return written
+
+
+def _fetch(url: str, file, max_bytes: int) -> int:
     with _public_session() as session:
         for _hop in range(MAX_REDIRECTS + 1):
             check_url(url)

@@ -1,6 +1,7 @@
 from rest_framework.response import Response
 from rest_framework.generics import GenericAPIView
 
+from api.slots import LOOKUP_SLOTS
 from btc.btc_client import BtcClient
 from rbx.models import VbtcToken
 
@@ -12,7 +13,8 @@ class GalxeVerifyView(GenericAPIView):
         sent_to_addresses = set()
 
         btc_client = BtcClient()
-        txs = btc_client.get_transactions(address)
+        with LOOKUP_SLOTS:
+            txs = btc_client.get_transactions(address)
 
         print(txs)
         if not txs:

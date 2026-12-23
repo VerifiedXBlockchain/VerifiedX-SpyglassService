@@ -1,4 +1,5 @@
 from django.conf import settings
+import socket
 import time
 import boto3
 import logging
@@ -12,11 +13,18 @@ from urllib.parse import urlparse
 import os
 import string
 from stat import S_ISDIR, S_ISREG
-from project.utils.safe_fetch import FetchError, UnsafeUrl, check_url, fetch_to_file
+from project.utils.safe_fetch import UnsafeUrl, active_budget, check_url, fetch_budget, fetch_to_file
 from project.utils.string import get_random_string
 from project.celery import app
 from rbx.exceptions import RBXException
 from shop.models import Listing
+
+SSH_PORT = 22
+SSH_CONNECT_TIMEOUT = 5
+# The banner, signing in, and any one answer during a copy.
+SSH_ANSWER_TIMEOUT = 10
+# A whole copy to the shop wallet outside a fetch_budget block.
+SSH_COPY_TIMEOUT = 120
 
 
 @app.task(autoretry_for=[RBXException])
@@ -210,18 +218,43 @@ def sftp_get_recursive(path, dest, sftp):
 
 
 def scp_up_file(local_path: str, remote_path: str):
-    ssh_client = paramiko.SSHClient()
-    ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    """Copy a file to the shop wallet within the caller's fetch_budget.
 
-    ssh_client.connect(
-        settings.RBX_SHOP_WALLET_IP,
-        username=settings.RBX_SHOP_WALLET_USERNAME,
-        password="",
-        key_filename=settings.RBX_WALLET_SSH_KEY_PATH,
-    )
+    The budget shuts the connection when the time is up, which ends whatever
+    paramiko is waiting for; that raises FetchFailed like a slow download.
+    """
+    budget = active_budget()
+    if budget is None:
+        with fetch_budget(SSH_COPY_TIMEOUT):
+            return scp_up_file(local_path, remote_path)
 
-    sftp = ssh_client.open_sftp()
-    sftp.put(local_path, remote_path)
+    budget.check()
+    try:
+        with socket.create_connection(
+            (settings.RBX_SHOP_WALLET_IP, SSH_PORT),
+            timeout=min(SSH_CONNECT_TIMEOUT, max(budget.remaining, 0.001)),
+        ) as sock, closing(paramiko.SSHClient()) as ssh_client:
+            budget.watch(sock)
+            budget.check()
+            ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            ssh_client.connect(
+                settings.RBX_SHOP_WALLET_IP,
+                username=settings.RBX_SHOP_WALLET_USERNAME,
+                password="",
+                key_filename=settings.RBX_WALLET_SSH_KEY_PATH,
+                sock=sock,
+                timeout=SSH_CONNECT_TIMEOUT,
+                banner_timeout=SSH_ANSWER_TIMEOUT,
+                auth_timeout=SSH_ANSWER_TIMEOUT,
+            )
+            sftp = ssh_client.open_sftp()
+            sftp.get_channel().settimeout(SSH_ANSWER_TIMEOUT)
+            sftp.put(local_path, remote_path)
+    except (OSError, EOFError, paramiko.SSHException):
+        budget.check()
+        raise
+    finally:
+        budget.forget()
 
 
 def scp_up_url(url: str):
@@ -244,12 +277,11 @@ def scp_up_url(url: str):
     try:
         with open(temp_path, "wb") as file:
             fetch_to_file(url, file)
-    except FetchError:
-        shutil.rmtree(temp_folder_path, ignore_errors=True)
-        raise
 
-    remote_path = f"{settings.RBX_WALLET_TEMP_PATH}/{filename}"  # TODO generate new folder on remote with random string
-    scp_up_file(temp_path, remote_path)
+        remote_path = f"{settings.RBX_WALLET_TEMP_PATH}/{filename}"  # TODO generate new folder on remote with random string
+        scp_up_file(temp_path, remote_path)
+    finally:
+        shutil.rmtree(temp_folder_path, ignore_errors=True)
 
     return remote_path
 

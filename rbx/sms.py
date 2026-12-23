@@ -1,7 +1,12 @@
 from django.conf import settings
+from twilio.http.http_client import TwilioHttpClient
 from twilio.rest import Client
 
-client = Client(settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN)
+client = Client(
+    settings.TWILIO_ACCOUNT_SID,
+    settings.TWILIO_AUTH_TOKEN,
+    http_client=TwilioHttpClient(timeout=10),
+)
 
 
 def send_sms(phone, body):
