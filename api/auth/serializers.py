@@ -7,7 +7,7 @@ from rest_framework import serializers, validators
 from rbx.utils import is_signature_valid
 from project.utils.string import get_random_string
 from api.auth.querysets import ALL_USERS_QUERYSET
-from api.slots import NODE_SLOTS
+from api.slots import SEND_SLOTS
 from access.models import AuthToken
 from django.core.cache import cache
 from django.utils import timezone
@@ -99,7 +99,7 @@ class SignTokenSerializer(serializers.ModelSerializer):
         address = validated_data["address"]
         signature = validated_data["signature"]
         check_sign_token_message(message)
-        with NODE_SLOTS:
+        with SEND_SLOTS:
             is_valid = is_signature_valid(message, address, signature)
         if not is_valid:
             raise serializers.ValidationError("Signature is not valid")

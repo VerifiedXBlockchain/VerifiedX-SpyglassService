@@ -20,7 +20,8 @@ from rbx.exceptions import RBXException
 from shop.models import Listing
 
 SSH_PORT = 22
-SSH_CONNECT_TIMEOUT = 5
+# Connecting, and then the key exchange.
+SSH_CONNECT_TIMEOUT = 10
 # The banner, signing in, and any one answer during a copy.
 SSH_ANSWER_TIMEOUT = 10
 # A whole copy to the shop wallet outside a fetch_budget block.
