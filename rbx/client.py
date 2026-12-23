@@ -10,10 +10,12 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import NewConnectionError
 from urllib3.util.retry import Retry
 from django.conf import settings
 from django.utils import timezone
 
+from project.utils.safe_fetch import fetch_budget
 from project.utils.url import join_url
 from rbx.exceptions import (
     InvalidMintPayload, InvalidNodePath, RBXException, UnsafeAssetFileName, UnsafeContractUid,
@@ -70,7 +72,8 @@ def _check_node_path(url: str) -> None:
 class _NodeHttp:
     """requests.get/post that attach the node token (see _node_headers).
 
-    Explicit headers passed by a caller win over the token entry.
+    Explicit headers passed by a caller win over the token entry. A call
+    that sets no timeout gets NODE_TIMEOUT.
     """
 
     @staticmethod
@@ -79,6 +82,7 @@ class _NodeHttp:
         token_headers = _node_headers(url)
         if token_headers:
             kwargs["headers"] = {**token_headers, **(kwargs.get("headers") or {})}
+        kwargs.setdefault("timeout", NODE_TIMEOUT)
         return kwargs
 
     def get(self, url: str, **kwargs):
@@ -90,6 +94,23 @@ class _NodeHttp:
 
 _http = _NodeHttp()
 
+# (connect, read) for a call that sets none. A web request must end inside
+# gunicorn's 30 seconds, and the wallets hang up after 30 as well, so the
+# longer limits of the web calls below stay under it too.
+NODE_TIMEOUT = (3, 10)
+# Work the node does before it answers: gathering coins, asking validators.
+NODE_WORK_TIMEOUT = (3, 20)
+# Calls whose result is lost, not undone, when the wait ends too soon
+# (payments, beacon transfers), and the two that build a contract.
+NODE_LONG_TIMEOUT = (3, 25)
+# A mint's downloads, uploads and node call together. The node call gets what
+# the files left of it, and at least MINT_NODE_MIN_SECONDS.
+MINT_SECONDS = 28
+MINT_NODE_MIN_SECONDS = 5
+# Crawler calls run on the default worker only, where nothing kills a slow
+# one: long enough for a shop to be reached, short enough that a node which
+# never answers gives the worker back.
+CRAWLER_TIMEOUT = (5, 30)
 # (connect, read) timeout for CLI calls on the sync path. These run inline on
 # the concurrency-1 blocks worker, so an unbounded call there stops block sync
 # for as long as the CLI holds the socket open. The read half is generous
@@ -343,11 +364,15 @@ def nft_data(payload: dict, *args) -> Optional[dict]:
 
     mint, uploads = build_mint_payload(payload)
     asset_urls = {}
-    for asset, name, source in uploads:
-        asset["Location"] = scp_up_url(source)
-        asset_urls[name] = source
+    started = time.monotonic()
+    with fetch_budget():
+        for asset, name, source in uploads:
+            asset["Location"] = scp_up_url(source)
+            asset_urls[name] = source
 
-    response = _http.post(url, json=mint)
+    connect = NODE_LONG_TIMEOUT[0]
+    left = MINT_SECONDS - connect - (time.monotonic() - started)
+    response = _http.post(url, json=mint, timeout=(connect, max(MINT_NODE_MIN_SECONDS, left)))
 
     logger.debug(f"NFT data response: {response.text}")
 
@@ -476,7 +501,7 @@ def get_beacon_assets(
     )
     logger.debug(f"Beacon assets URL: {url}")
 
-    response = _http.get(url)
+    response = _http.get(url, timeout=NODE_LONG_TIMEOUT)
 
     logger.debug(f"Beacon assets response: {response.text}")
 
@@ -498,7 +523,7 @@ def beacon_upload_request(
     )
 
     try:
-        response = _http.get(url)
+        response = _http.get(url, timeout=NODE_LONG_TIMEOUT)
     except requests.RequestException as e:
         logger.error(f"Beacon upload request failed: {e}")
         return None
@@ -665,7 +690,7 @@ def verify_nft_ownership(sig: str) -> bool:
 # region Voting
 def get_topics() -> Optional[dict]:
     url = join_url(BASE_URL, f"voapi/VOV1/GetAllTopics")
-    response = _http.get(url)
+    response = _http.get(url, timeout=CLI_TIMEOUT)
 
     if response.status_code != 200:
         raise RBXException
@@ -726,7 +751,7 @@ def validate_signature(message: str, address: str, signature: str) -> bool:
 def get_all_shops() -> Optional[list[dict]]:
 
     url = join_url(SHOP_CRAWLER_BASE_URL, "dstapi/DSTV1/GetDecShopStateTreiList")
-    response = _http.get(url)
+    response = _http.get(url, timeout=CRAWLER_TIMEOUT)
 
     if response.status_code != 200:
         raise RBXException
@@ -744,7 +769,7 @@ def get_shop(shop_url: str) -> Optional[dict]:
     url = join_url(
         SHOP_CRAWLER_BASE_URL, f"dstapi/DSTV1/GetNetworkDecShopInfo/{shop_url}"
     )
-    response = _http.get(url)
+    response = _http.get(url, timeout=CRAWLER_TIMEOUT)
 
     if response.status_code != 200:
         raise RBXException
@@ -757,7 +782,7 @@ def get_shop(shop_url: str) -> Optional[dict]:
 
 def get_active_connections() -> list[dict]:
     url = join_url(SHOP_CRAWLER_BASE_URL, f"wsapi/WebShopV1/GetConnections")
-    response = _http.get(url)
+    response = _http.get(url, timeout=CRAWLER_TIMEOUT)
 
     if response.status_code != 200:
         return False
@@ -787,7 +812,7 @@ def is_already_connected_to_shop(shop_url: str) -> bool:
 
 def clear_pings():
     url = join_url(SHOP_CRAWLER_BASE_URL, f"wsapi/WebShopV1/ClearPingRequest")
-    _http.get(url)
+    _http.get(url, timeout=CRAWLER_TIMEOUT)
 
 
 def ping_check(shop_url: str, ping_id: str = None, attempt: int = 1) -> bool:
@@ -798,7 +823,7 @@ def ping_check(shop_url: str, ping_id: str = None, attempt: int = 1) -> bool:
     url = join_url(
         SHOP_CRAWLER_BASE_URL, f"wsapi/WebShopV1/PingShop/{ping_id}/{shop_url}"
     )
-    response = _http.get(url)
+    response = _http.get(url, timeout=CRAWLER_TIMEOUT)
 
     data = response.json()
 
@@ -814,7 +839,7 @@ def ping_check(shop_url: str, ping_id: str = None, attempt: int = 1) -> bool:
     check_url = join_url(
         SHOP_CRAWLER_BASE_URL, f"wsapi/WebShopV1/CheckPingShop/{ping_id}"
     )
-    check_response = _http.get(check_url)
+    check_response = _http.get(check_url, timeout=CRAWLER_TIMEOUT)
 
     check_data = check_response.json()
     if "Success" not in check_data or check_data["Success"] != True:
@@ -856,9 +881,13 @@ def connect_to_shop(
         url = join_url(
             SHOP_CRAWLER_BASE_URL, f"wsapi/WebShopV1/ConnectToDecShop/{address}/{shop_url}"
         )
-        response = _http.get(url)
+        try:
+            response = _http.get(url, timeout=CRAWLER_TIMEOUT)
+        except requests.Timeout as e:
+            logging.warning(f"No answer connecting to shop ({shop_url}): {e}")
+            response = None
 
-        if response.text == "true":
+        if response is not None and response.text == "true":
             success = ping_check(shop_url)
             logging.info("Connected.")
             return success, True
@@ -907,7 +936,8 @@ def _request_auction_data(listing_id: int, shop_url: str):
         join_url(
             SHOP_CRAWLER_BASE_URL,
             f"wsapi/WebShopV1/GetShopSpecificAuction/{listing_id}/{settings.RBX_SHOP_CRAWLER_KEYPAIR_ADDRESS}/{shop_url}",
-        )
+        ),
+        timeout=CRAWLER_TIMEOUT,
     )
 
     time.sleep(0.25)
@@ -915,7 +945,8 @@ def _request_auction_data(listing_id: int, shop_url: str):
         join_url(
             SHOP_CRAWLER_BASE_URL,
             f"wsapi/WebShopV1/GetShopListingBids/{listing_id}/{settings.RBX_SHOP_CRAWLER_KEYPAIR_ADDRESS}/{shop_url}",
-        )
+        ),
+        timeout=CRAWLER_TIMEOUT,
     )
     time.sleep(0.25)
 
@@ -943,7 +974,7 @@ def get_shop_data(shop_url: str) -> Optional[dict]:
 def _finalize_data(shop_url: str, attempt=1):
     logging.info("Getting data")
     response = _http.get(
-        join_url(SHOP_CRAWLER_BASE_URL, f"wsapi/WebShopV1/GetDecShopData")
+        join_url(SHOP_CRAWLER_BASE_URL, f"wsapi/WebShopV1/GetDecShopData"), timeout=CRAWLER_TIMEOUT
     )
 
     if response.status_code != 200:
@@ -984,7 +1015,7 @@ def _finalize_data(shop_url: str, attempt=1):
 
         try:
             updated_response = _http.get(
-                join_url(SHOP_CRAWLER_BASE_URL, f"wsapi/WebShopV1/GetDecShopData")
+                join_url(SHOP_CRAWLER_BASE_URL, f"wsapi/WebShopV1/GetDecShopData"), timeout=CRAWLER_TIMEOUT
             )
             data = updated_response.json()
             updated_data = data["MultiDecShopData"][shop_url]
@@ -1074,6 +1105,7 @@ def send_raw_bid(bid: Bid) -> bool:
         url,
         headers=headers,
         json=json_payload,
+        timeout=CRAWLER_TIMEOUT,
     )
 
     if response.status_code != 200:
@@ -1111,7 +1143,7 @@ def _check_if_bid_is_received(bid: Bid, attempt: int = 0):
 
     logging.info(f"Checking status of bid {bid.bid_id}")
 
-    response = _http.get(url)
+    response = _http.get(url, timeout=CRAWLER_TIMEOUT)
     try:
         data = response.json()
         success = data["Success"] == True
@@ -1160,7 +1192,7 @@ def _check_if_bid_is_received(bid: Bid, attempt: int = 0):
 def get_vbtc_compile_data(rbx_address: str):
 
     url = join_url(BASE_URL, f"btcapi/BTCV2/GetTokenizationDetails/{rbx_address}")
-    response = _http.get(url)
+    response = _http.get(url, timeout=NODE_WORK_TIMEOUT)
     data = response.json()
     if "Success" in data and data["Success"] == True:
         return {
@@ -1198,7 +1230,8 @@ def send_testnet_funds(from_address: str, to_address: str, amount: Decimal):
         url = join_url(
             BASE_URL, f"api/V1/SendTransaction/{from_address}/{to_address}/{amount_str}"
         )
-        response = _http.get(url)
+        # The node may have paid even when its answer comes too late.
+        response = _http.get(url, timeout=NODE_LONG_TIMEOUT)
         return parse_send_transaction(response.text)
 
     return None
@@ -1233,7 +1266,7 @@ def withdraw_btc(payload: dict):
     url = join_url(BASE_URL, f"btcapi/btcv2/WithdrawalCoinRawTX")
     logger.info(f"URL: {url}")
 
-    response = _http.post(url, json=payload, timeout=30)
+    response = _http.post(url, json=payload, timeout=NODE_LONG_TIMEOUT)
 
     data = response.json()
     logger.info(f"RESPONSE: {json.dumps(data)}")
@@ -1243,11 +1276,20 @@ def withdraw_btc(payload: dict):
 # region vBTC V2
 
 
-def _vbtc_v2_request(method, path, payload=None, timeout=30):
+def _never_left(error) -> bool:
+    """True when a request failed before the node could have received it."""
+    if isinstance(error, (requests.ConnectTimeout, InvalidNodePath)):
+        return True
+    cause = error.args[0] if error.args else None
+    return isinstance(getattr(cause, "reason", None), NewConnectionError)
+
+
+def _vbtc_v2_request(method, path, payload=None, timeout=NODE_WORK_TIMEOUT):
     """Shared helper for vBTC V2 CLI requests."""
     logger = logging.getLogger(__name__)
     url = join_url(BASE_URL, path)
     logger.info(f"VBTC_V2: {method.upper()} {url}")
+    sends = path.startswith("vbtcapi/vbtc/SendRaw")
     try:
         if method == "get":
             response = _http.get(url, timeout=timeout)
@@ -1256,13 +1298,20 @@ def _vbtc_v2_request(method, path, payload=None, timeout=30):
         if not response.ok:
             # The node answers a refusal with HTTP 200; anything else is from
             # something in between (a proxy's error page), not an answer.
+            # A 4xx turned the request away; after a 5xx it may have arrived.
+            sends = sends and response.status_code >= 500
             raise ValueError(f"HTTP {response.status_code}")
         result = response.json()
+        if sends and not isinstance(result, dict):
+            raise ValueError("The node's answer could not be read.")
     except Exception as e:
         logger.error(f"Error in vBTC V2 request {path}: {e}")
+        message = str(e)
+        if sends and not _never_left(e):
+            message = "The node gave no clear answer. The transaction may still have been sent."
         # No answer at all (a timeout, a refused connection, a body that is
         # not JSON), told apart from a refusal the node answered with.
-        return {"Success": False, "Message": str(e), "Unreachable": True}
+        return {"Success": False, "Message": message, "Unreachable": True}
 
     # The CLI reports a refusal in the body with HTTP 200, and logs nothing of
     # its own on several of these paths. Unless the reason is recorded here it
@@ -1335,7 +1384,7 @@ def get_raw_create_contract_tx(payload: dict):
         "post",
         "vbtcapi/vbtc/GetRawCreateContractTxData",
         payload,
-        timeout=60,
+        timeout=NODE_LONG_TIMEOUT,
     )
 
 
@@ -1344,6 +1393,7 @@ def send_raw_create_contract_tx(payload: dict):
         "post",
         "vbtcapi/vbtc/SendRawCreateContractTx",
         payload,
+        timeout=NODE_LONG_TIMEOUT,
     )
 
 
@@ -1362,6 +1412,7 @@ def send_raw_transfer_vbtc_tx(payload: dict):
         "post",
         "vbtcapi/vbtc/SendRawTransferVBTCTx",
         payload,
+        timeout=NODE_LONG_TIMEOUT,
     )
 
 
@@ -1388,6 +1439,7 @@ def send_raw_request_withdrawal_tx(payload: dict):
         "post",
         "vbtcapi/vbtc/SendRawRequestWithdrawalTx",
         payload,
+        timeout=NODE_LONG_TIMEOUT,
     )
 
 
@@ -1398,6 +1450,7 @@ def prepare_complete_withdrawal(payload: dict):
         "post",
         "vbtcapi/vbtc/PrepareCompleteWithdrawalRaw",
         payload,
+        timeout=NODE_LONG_TIMEOUT,
     )
 
 
@@ -1425,6 +1478,7 @@ def send_raw_complete_withdrawal_tx(payload: dict):
         "post",
         "vbtcapi/vbtc/SendRawCompleteWithdrawalTx",
         payload,
+        timeout=NODE_LONG_TIMEOUT,
     )
 
 
@@ -1443,6 +1497,7 @@ def send_raw_cancel_withdrawal_tx(payload: dict):
         "post",
         "vbtcapi/vbtc/SendRawCancelWithdrawalTx",
         payload,
+        timeout=NODE_LONG_TIMEOUT,
     )
 
 

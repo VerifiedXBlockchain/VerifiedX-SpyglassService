@@ -146,6 +146,7 @@ class SendMasterNodesView(ListModelMixin, CreateModelMixin, GenericAPIView):
                         "Accept": "application/json",
                     },
                     data=json.dumps(payload),
+                    timeout=(3, 10),
                 )
 
             return Response({"success": True}, status=200)

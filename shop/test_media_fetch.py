@@ -242,14 +242,25 @@ class FetchTests(_LocalServerTestCase):
 
 class ScpUpUrlTests(_LocalServerTestCase):
     def test_uploads_the_fetched_file(self):
-        with override_settings(RBX_TEMP_PATH=self._temp_dir()), \
-                patch.object(media, "scp_up_file") as scp:
+        temp_dir, copied = self._temp_dir(), []
+
+        def copy(local_path, remote_path):
+            with open(local_path, "rb") as f:
+                copied.append((remote_path, f.read()))
+
+        with override_settings(RBX_TEMP_PATH=temp_dir), \
+                patch.object(media, "scp_up_file", side_effect=copy):
             remote = media.scp_up_url(f"{self.base}/image.png")
-        local_path, remote_path = scp.call_args.args
-        self.assertEqual(remote, remote_path)
+        self.assertEqual(copied, [(remote, b"PNGDATA")])
         self.assertTrue(remote.endswith("/image.png"))
-        with open(local_path, "rb") as f:
-            self.assertEqual(f.read(), b"PNGDATA")
+        self.assertEqual(os.listdir(temp_dir), [])
+
+    def test_a_failed_copy_leaves_no_folder(self):
+        temp_dir = self._temp_dir()
+        with override_settings(RBX_TEMP_PATH=temp_dir), \
+                patch.object(media, "scp_up_file", side_effect=OSError("down")), self.assertRaises(OSError):
+            media.scp_up_url(f"{self.base}/image.png")
+        self.assertEqual(os.listdir(temp_dir), [])
 
     def test_a_failed_fetch_uploads_nothing_and_leaves_no_folder(self):
         temp_dir = self._temp_dir()
