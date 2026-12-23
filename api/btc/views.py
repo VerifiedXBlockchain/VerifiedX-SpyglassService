@@ -9,6 +9,7 @@ from django.utils import timezone
 from django.core.cache import cache
 from django.db import connection
 from django.db.models import Case, F, Max, Q, Value, When
+from rest_framework.exceptions import Throttled
 from rest_framework.response import Response
 from rest_framework.generics import GenericAPIView, RetrieveAPIView
 from api.btc.constants import FALLBACK_VBTC_IMAGE_DATA
@@ -23,6 +24,7 @@ from api.btc.serializers import (
 )
 from api.pagination import StandardPagination
 from api.prefetch import prefetch_nft_listings
+from api.slots import NODE_SLOTS
 from rbx.client import (
     get_default_vbtc_base64_image_data,
     get_vbtc_compile_data,
@@ -84,7 +86,8 @@ class BtcAddressView(GenericAPIView):
             return Response({"message": "offset must be an integer"}, status=400)
 
         try:
-            data = BtcExplorerClient().get_address(address, offset)
+            with NODE_SLOTS:
+                data = BtcExplorerClient().get_address(address, offset)
         except BtcOffsetUnsupported as e:
             return Response({"message": str(e)}, status=400)
         except BtcAddressNotFound:
@@ -123,7 +126,8 @@ class VbtcDefaultImageView(GenericAPIView):
 
     def get(self, request, *args, **kwargs):
 
-        data = get_default_vbtc_base64_image_data()
+        with NODE_SLOTS:
+            data = get_default_vbtc_base64_image_data()
         if data:
             return Response({"data": data}, status=200)
 
@@ -270,8 +274,12 @@ class VbtcV2DetailView(RetrieveAPIView):
         # call here: it held gunicorn workers on mainnet; the sweep covers it.
         throttle_key = f"vbtcv2:balance_refresh:{token.sc_identifier}"
         if token.is_watched and cache.add(throttle_key, 1, timeout=15):
-            refresh_watched_backing(token)
-            token.refresh_from_db()
+            try:
+                with NODE_SLOTS:
+                    refresh_watched_backing(token)
+                token.refresh_from_db()
+            except Throttled:
+                pass  # The stored figure answers; the next refresh is seconds away.
         return Response(self.get_serializer(token).data)
 
     def get_serializer_class(self):
@@ -327,7 +335,8 @@ def _node_message(result):
 
 def _vbtc_v2_proxy(cli_func, payload, error_msg="Operation failed"):
     """Shared proxy helper — calls CLI, normalizes response."""
-    result = cli_func(payload) if payload is not None else cli_func()
+    with NODE_SLOTS:
+        result = cli_func(payload) if payload is not None else cli_func()
     success = result.get("Success", False)
     if success:
         return Response({"success": True, **{k: v for k, v in result.items() if k != "Success"}})
@@ -360,7 +369,9 @@ class VbtcV2CeremonyPrepareView(GenericAPIView):
         if err:
             return err
 
-        result = prepare_vbtc_v2_ceremony(request.data["owner_address"])
+        owner_address = request.data["owner_address"]
+        with NODE_SLOTS:
+            result = prepare_vbtc_v2_ceremony(owner_address)
         success = result.get("Success", False)
 
         if success:
@@ -545,7 +556,8 @@ class VbtcV2CeremonyStatusView(GenericAPIView):
 
     def get(self, request, *args, **kwargs):
         ceremony_id = self.kwargs["ceremony_id"]
-        result = get_vbtc_v2_ceremony_status(ceremony_id)
+        with NODE_SLOTS:
+            result = get_vbtc_v2_ceremony_status(ceremony_id)
         success = result.get("Success", False)
 
         if success:
@@ -1115,7 +1127,8 @@ class VbtcV2BeaconUploadView(GenericAPIView):
         to_address = self.kwargs["to_address"]
         signature = self.kwargs["signature"]
 
-        result = vbtc_v2_beacon_upload(sc_identifier, to_address, signature)
+        with NODE_SLOTS:
+            result = vbtc_v2_beacon_upload(sc_identifier, to_address, signature)
 
         if result.get("success"):
             return Response(result)
@@ -1133,7 +1146,8 @@ class VbtcV2OwnershipTransferDataView(GenericAPIView):
         to_address = self.kwargs["to_address"]
         locator = self.kwargs["locator"]
 
-        result = get_vbtc_v2_ownership_transfer_data(sc_identifier, to_address, locator)
+        with NODE_SLOTS:
+            result = get_vbtc_v2_ownership_transfer_data(sc_identifier, to_address, locator)
 
         # The CLI returns the TX data array directly on success, or {Success: false, Message} on error
         if isinstance(result, list):
@@ -1161,7 +1175,8 @@ class BtcBroadcastView(GenericAPIView):
             )
 
         client = BtcClient()
-        result = client.broadcast_transaction(raw_tx_hex)
+        with NODE_SLOTS:
+            result = client.broadcast_transaction(raw_tx_hex)
 
         if result.get("success"):
             return Response({
