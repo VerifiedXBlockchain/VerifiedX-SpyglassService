@@ -6,6 +6,8 @@ import uuid
 import shutil
 import os
 import paramiko
+from contextlib import closing
+from pathlib import PurePosixPath
 from urllib.parse import urlparse
 import os
 import string
@@ -252,22 +254,22 @@ def scp_up_url(url: str):
     return remote_path
 
 
-def scp_down_file(remote_path: str):
-    ssh_client = paramiko.SSHClient()
-    ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+def scp_down_file(remote_path: str, local_dir: str):
+    with closing(paramiko.SSHClient()) as ssh_client:
+        ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        ssh_client.connect(
+            settings.RBX_SHOP_WALLET_IP,
+            username=settings.RBX_SHOP_WALLET_USERNAME,
+            password="",
+            key_filename=settings.RBX_WALLET_SSH_KEY_PATH,
+        )
+        sftp = ssh_client.open_sftp()
+        folder = sftp.normalize(settings.RBX_SHOP_ASSETS_FOLDER_PATH)
+        resolved = sftp.normalize(remote_path)
+        path = PurePosixPath(resolved)
+        if ".." in path.parts or PurePosixPath(folder) not in path.parents:
+            raise ValueError("The file must be inside the assets folder.")
 
-    ssh_client.connect(
-        settings.RBX_SHOP_WALLET_IP,
-        username=settings.RBX_SHOP_WALLET_USERNAME,
-        password="",
-        key_filename=settings.RBX_WALLET_SSH_KEY_PATH,
-    )
-
-    filename = os.path.basename(remote_path)
-
-    local_path = f"{settings.RBX_TEMP_PATH}/{filename}"  # TODO: generate random folder
-
-    sftp = ssh_client.open_sftp()
-    sftp.get(remote_path, local_path)
-
-    return local_path
+        local_path = os.path.join(local_dir, os.path.basename(remote_path))
+        sftp.get(resolved, local_path)
+        return local_path

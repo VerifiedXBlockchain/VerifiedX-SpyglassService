@@ -8,7 +8,7 @@ from typing import Tuple
 import rbx.client as client
 from api.raw.serializers import RawTransactionSerializer
 from project.utils.safe_fetch import FetchFailed, UnsafeUrl
-from rbx.exceptions import RBXException, UnsafeAssetFileName, UnsafeContractUid
+from rbx.exceptions import InvalidMintPayload, RBXException, UnsafeAssetFileName, UnsafeContractUid
 from shop.tasks import remote_nft_media_to_urls
 
 
@@ -101,6 +101,8 @@ class SmartContractDataView(GenericAPIView):
                 {"error": str(e), "file_name": e.file_name},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        except InvalidMintPayload as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except UnsafeUrl as e:
             return Response(
                 {"error": str(e), "reason": e.reason},

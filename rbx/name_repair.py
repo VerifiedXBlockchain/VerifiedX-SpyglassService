@@ -12,7 +12,7 @@ from collections import defaultdict
 
 from django.db import connection, transaction
 
-from rbx.exceptions import RBXException
+from rbx.exceptions import InvalidNodePath, RBXException
 from rbx.models import Address, Adnr, Transaction
 
 
@@ -235,7 +235,7 @@ def compare_with_node(state, client=None):
                 disagree.append(f"{domain}: owner here {name['address']}, node {node}")
             if name["linked"] != [name["address"]]:
                 disagree.append(f"{domain}: linked to {name['linked'] or 'no row'}, owner {name['address']}")
-        except RBXException as e:
+        except (RBXException, InvalidNodePath) as e:
             unchecked.append(f"{domain}: {e}")
 
     vfx_addresses, btc_addresses = _owner_addresses()
@@ -243,7 +243,7 @@ def compare_with_node(state, client=None):
         for address in addresses:
             try:
                 node = client.resolve_address_name(address, asset)
-            except RBXException as e:
+            except (RBXException, InvalidNodePath) as e:
                 unchecked.append(f"{address} ({asset}): {e}")
                 continue
             here = ours.get(address, [])

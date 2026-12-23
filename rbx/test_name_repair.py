@@ -5,6 +5,7 @@ import io
 import json
 import os
 import tempfile
+from unittest.mock import patch
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -174,6 +175,27 @@ class CompareWithNodeTests(TestCase):
         node = FakeNode(names={"alice.vfx": FRESH}, down={"alice.vfx"})
         result = name_repair.compare_with_node(self.state, node)
         self.assertEqual((result["checked"], len(result["unchecked"])), (0, 1))
+
+    def test_invalid_domain_is_unchecked_and_the_next_name_is_compared(self):
+        self.state["c2"] = {**self.state["c1"], "domain": "../name.vfx"}
+        with patch("rbx.client._get_session") as session:
+            response = session.return_value.get.return_value
+            response.status_code = 200
+            response.json.return_value = {"Success": True, "Address": FRESH}
+            result = name_repair.compare_with_node(self.state)
+        self.assertEqual(result["unchecked"], ["../name.vfx: Invalid node path."])
+        self.assertEqual(result["checked"], 1)
+        self.assertEqual(result["disagree"], [])
+
+    def test_invalid_address_is_unchecked_and_the_next_address_is_compared(self):
+        with patch.object(name_repair, "_owner_addresses", return_value=(["..", OWNER], [])), \
+                patch("rbx.client._get_session") as session:
+            response = session.return_value.get.return_value
+            response.status_code = 200
+            response.json.return_value = {"Success": True, "Adnr": "bob.vfx"}
+            result = name_repair.compare_with_node({})
+        self.assertEqual(result["unchecked"], [".. (rbx): Invalid node path."])
+        self.assertEqual(result["disagree"], [f"{OWNER}: node holds bob.vfx, here no name"])
 
     def test_the_command_fails_when_the_comparison_is_incomplete(self):
         from unittest.mock import patch

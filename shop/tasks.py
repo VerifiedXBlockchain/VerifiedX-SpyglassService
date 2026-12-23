@@ -1,11 +1,15 @@
 import time
 import json
+import re
+import tempfile
 import requests
 import pdf2image
 from project.celery import app
 from rbx.exceptions import RBXException
 import logging
-from rbx.client import get_shop, get_shop_data, send_raw_bid, connect_to_shop
+from rbx.client import (
+    get_shop, get_shop_data, send_raw_bid, connect_to_shop, is_safe_asset_file_name,
+)
 from project.utils.string import get_random_string
 import string
 from .models import Shop, Collection, Listing, Auction, Bid
@@ -387,7 +391,9 @@ def submit_bid(bid_pk: int):
 @app.task(autoretry_for=[RBXException])
 def remote_nft_media_to_urls(sc_id: str) -> list[str]:
 
-    from rbx.models import Nft
+    if not isinstance(sc_id, str) or not re.fullmatch(r"[0-9a-fA-F]{32}:[0-9]+", sc_id):
+        logging.warning("Skipping invalid contract ID %r", sc_id)
+        return
 
     try:
         nft = Nft.objects.get(identifier=sc_id)
@@ -395,9 +401,9 @@ def remote_nft_media_to_urls(sc_id: str) -> list[str]:
         print(f"Could not find NFT with identifier of {sc_id}")
         return
 
-    asset_filenames = [nft.primary_asset_name]  # TODO: handle multi asset
+    asset_filenames = [nft.primary_asset_name]
 
-    data = json.loads(nft.smart_contract_data)
+    data = json.loads(nft.smart_contract_data or "{}")
     if "SmartContractMain" in data:
         d = data["SmartContractMain"]
         if "Features" in d and d["Features"] and len(d["Features"]) > 0:
@@ -414,22 +420,26 @@ def remote_nft_media_to_urls(sc_id: str) -> list[str]:
                     if "FeatureFeatures" in f and f["FeatureFeatures"]:
                         phases = f["FeatureFeatures"]
                         for phase in phases:
-                            if "SmartContractAsset" in phase:
-                                if "Name" in phase["SmartContractAsset"]:
-                                    asset_filenames.append(
-                                        phase["SmartContractAsset"]["Name"]
-                                    )
+                            asset = phase.get("SmartContractAsset")
+                            if isinstance(asset, dict) and "Name" in asset:
+                                asset_filenames.append(asset["Name"])
 
     asset_urls = {}
     for f in asset_filenames:
+        if not isinstance(f, str) or not f or not is_safe_asset_file_name(f):
+            logging.warning("Skipping invalid asset name %r for %s", f, sc_id)
+            continue
         remote_path = (
             f"{settings.RBX_SHOP_ASSETS_FOLDER_PATH}/{sc_id.replace(':', '')}/{f}"
         )
-        path = scp_down_file(remote_path)
-        url = upload_to_s3(sc_id, path, bucket=settings.AWS_BUCKET_NFT_ASSETS)
+        with tempfile.TemporaryDirectory(dir=settings.RBX_TEMP_PATH) as local_dir:
+            path = scp_down_file(remote_path, local_dir)
+            url = upload_to_s3(sc_id, path, bucket=settings.AWS_BUCKET_NFT_ASSETS)
 
         asset_urls[f] = url
 
+    if not asset_urls:
+        return
     nft.asset_urls = asset_urls
     nft.save()
 
