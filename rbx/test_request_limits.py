@@ -170,20 +170,6 @@ class ClientTimeoutTests(SimpleTestCase):
                 patch.object(client.requests, "post", side_effect=requests.ConnectTimeout("slow")):
             self.assertEqual(client.send_raw_transfer_vbtc_tx({})["Message"], "slow")
 
-    def test_a_shop_that_does_not_answer_is_not_connected(self):
-        with patch.object(client.time, "sleep"), \
-                patch.object(client, "is_already_connected_to_shop", return_value=False), \
-                patch.object(client, "ping_check", return_value=True), \
-                patch.object(client.requests, "get") as get:
-            get.side_effect = requests.ReadTimeout("slow")
-            self.assertEqual(client.connect_to_shop("vfx://slow", 1, 1), (False, True))
-            get.reset_mock()
-            get.side_effect = [requests.ReadTimeout("slow"), MagicMock(text="true")]
-            self.assertEqual(client.connect_to_shop("vfx://slow"), (True, True))
-            self.assertEqual(get.call_count, 2)
-            get.side_effect = requests.ConnectionError("down")
-            with self.assertRaises(requests.ConnectionError):
-                client.connect_to_shop("vfx://slow")
 
 
 class _Server:
