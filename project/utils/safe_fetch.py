@@ -69,7 +69,7 @@ class _Budget:
 
     def check(self) -> None:
         if not self.remaining:
-            raise FetchFailed("timeout", f"The download took longer than {self.seconds} seconds.")
+            raise FetchFailed("timeout", f"The files took longer than {self.seconds} seconds.")
 
     def watch(self, sock) -> None:
         # A second handle on the same connection: TLS takes over the first.
@@ -98,10 +98,15 @@ class _Budget:
 _active = threading.local()
 
 
+def active_budget():
+    """The fetch_budget this thread is in, or None."""
+    return getattr(_active, "budget", None)
+
+
 @contextlib.contextmanager
 def fetch_budget(seconds: float = None):
-    """One time limit (TOTAL_TIMEOUT) for every fetch_to_file call in the block."""
-    outer = getattr(_active, "budget", None)
+    """One time limit (TOTAL_TIMEOUT) for every transfer in the block."""
+    outer = active_budget()
     _active.budget = budget = _Budget(TOTAL_TIMEOUT if seconds is None else seconds)
     try:
         yield budget
@@ -111,7 +116,7 @@ def fetch_budget(seconds: float = None):
 
 
 def _getaddrinfo(host: str, port: int):
-    budget = getattr(_active, "budget", None)
+    budget = active_budget()
     if budget is None:
         return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
 
@@ -178,7 +183,7 @@ def resolve_public(host: str, port: int) -> list:
 class _PublicConnectionMixin:
     def _new_conn(self):
         infos = resolve_public(self._dns_host, self.port)
-        budget = getattr(_active, "budget", None)
+        budget = active_budget()
         last_error = None
         for family, socktype, proto, _canon, sockaddr in infos:
             if budget is not None:
@@ -276,7 +281,7 @@ def fetch_to_file(url: str, file, max_bytes: int = MAX_FETCH_BYTES) -> int:
     FetchFailed when the host cannot be reached, times out or answers an error.
     Outside a fetch_budget block the call gets TOTAL_TIMEOUT for itself.
     """
-    budget = getattr(_active, "budget", None)
+    budget = active_budget()
     if budget is None:
         with fetch_budget():
             return fetch_to_file(url, file, max_bytes)
