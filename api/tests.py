@@ -18,5 +18,5 @@ class NetworkMetricsViewTests(TestCase):
         with patch("rbx.tasks.network_metrics", return_value=None) as node:
             response = self.get()
         self.assertEqual(response.status_code, 200)
-        node.assert_called_once()
+        node.assert_not_called()
         self.assertIsNone(response.json()["vbtc_v2_rewind_hold"])

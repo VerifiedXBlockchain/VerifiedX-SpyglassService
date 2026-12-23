@@ -24,6 +24,20 @@ def setup_periodic_tasks(sender, **kwargs):
     # Generous enough that runner/worker clock skew can't expire live ticks.
     sender.add_periodic_task(10, sync_the_blocks.s(), name="Sync Blocks", expires=120)
 
+    # The figures the API serves as stored (api.views, rbx.views).
+    sender.add_periodic_task(
+        10, refresh_network_metrics.s(), name="Refresh Network Metrics", expires=60
+    )
+    sender.add_periodic_task(
+        20, refresh_circulation.s(), name="Refresh Circulation", expires=60
+    )
+    sender.add_periodic_task(
+        50, refresh_stats.s(), name="Refresh Stats", expires=60
+    )
+    sender.add_periodic_task(
+        60, refresh_cli_version.s(), name="Refresh CLI Version", expires=60
+    )
+
     if settings.IS_DEVNET:
         return
 
@@ -53,6 +67,49 @@ def sync_the_blocks():
     from django.core import management
 
     management.call_command("sync_blocks")
+
+
+def _one_at_a_time(task, refresh):
+    """Run the refresh unless the previous run of the same task is still
+    going. The lock outlives the task's hard time limit, so a run that was
+    killed holds the next ones back only that long."""
+    from django.core.cache import cache
+
+    key = f"running:{task.name}"
+    if not cache.add(key, True, task.time_limit):
+        return
+    try:
+        refresh()
+    finally:
+        cache.delete(key)
+
+
+@app.task(bind=True, soft_time_limit=8, time_limit=20)
+def refresh_network_metrics(self):
+    from django.core import management
+
+    _one_at_a_time(self, lambda: management.call_command("sync_network_metrics"))
+
+
+@app.task(bind=True, soft_time_limit=120, time_limit=150)
+def refresh_circulation(self):
+    from django.core import management
+
+    _one_at_a_time(self, lambda: management.call_command("sync_circulation"))
+
+
+@app.task(bind=True, soft_time_limit=120, time_limit=150)
+def refresh_stats(self):
+    from rbx.views import refresh_stats_rows
+
+    _one_at_a_time(self, refresh_stats_rows)
+
+
+@app.task(bind=True, soft_time_limit=30, time_limit=45)
+def refresh_cli_version(self):
+    from api.views import refresh_cli_version
+
+    _one_at_a_time(self, refresh_cli_version)
 
 
 @app.task(soft_time_limit=60, time_limit=90)
