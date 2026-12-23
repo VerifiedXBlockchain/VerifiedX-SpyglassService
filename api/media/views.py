@@ -4,6 +4,7 @@ import logging
 import string
 
 import boto3
+from botocore.config import Config
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
@@ -14,11 +15,14 @@ from rest_framework.response import Response
 from api import exceptions
 from api.media.serializers import AssociateMediaSerializer
 from api.permissions import is_authenticated_with_address
+from api.slots import TRANSFER_SLOTS
 from project.utils.string import get_random_string
 from rbx.models import Nft
 from api.nft.serializers import NftSerializer
 
 MAX_FILE_SIZE = 157286400
+# boto3 waits 60 seconds and tries five times by default.
+S3_CONFIG = Config(connect_timeout=3, read_timeout=10, retries={"total_max_attempts": 2})
 
 
 def nft_asset_origin():
@@ -67,9 +71,11 @@ class UploadAssetView(GenericAPIView):
                 "s3",
                 aws_access_key_id=access_key,
                 aws_secret_access_key=secret_key,
+                config=S3_CONFIG,
             )
 
-            s3.upload_fileobj(file, bucket, key, ExtraArgs={"ACL": "public-read"})
+            with TRANSFER_SLOTS:
+                s3.upload_fileobj(file, bucket, key, ExtraArgs={"ACL": "public-read"})
             url = f"{nft_asset_origin()}{key}"
 
             return Response({"url": url})

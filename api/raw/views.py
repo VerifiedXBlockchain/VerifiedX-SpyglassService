@@ -7,6 +7,7 @@ from typing import Tuple
 
 import rbx.client as client
 from api.raw.serializers import RawTransactionSerializer
+from api.slots import NODE_SLOTS, TRANSFER_SLOTS
 from project.utils.safe_fetch import FetchFailed, UnsafeUrl
 from rbx.exceptions import InvalidMintPayload, RBXException, UnsafeAssetFileName, UnsafeContractUid
 from shop.tasks import remote_nft_media_to_urls
@@ -22,7 +23,8 @@ class TransactionView(GenericAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         transaction = serializer.validated_data.get("transaction")
-        data = self.process(transaction)
+        with NODE_SLOTS:
+            data = self.process(transaction)
         if not data:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -54,7 +56,8 @@ class SendTransactionView(TransactionView):
 
 class RetrieveTimestampView(GenericAPIView):
     def post(self, request, *args, **kwargs):
-        data = client.get_timestamp()
+        with NODE_SLOTS:
+            data = client.get_timestamp()
         if not data:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response(data, status=status.HTTP_200_OK)
@@ -62,7 +65,8 @@ class RetrieveTimestampView(GenericAPIView):
 
 class RetrieveAddressNonceView(GenericAPIView):
     def post(self, request, *args, **kwargs):
-        data = client.get_address_nonce(kwargs["address"])
+        with NODE_SLOTS:
+            data = client.get_address_nonce(kwargs["address"])
         if data is None:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response(data, status=status.HTTP_200_OK)
@@ -70,9 +74,10 @@ class RetrieveAddressNonceView(GenericAPIView):
 
 class ValidateSignatureView(GenericAPIView):
     def post(self, request, *args, **kwargs):
-        is_valid = client.validate_signature(
-            kwargs["message"], kwargs["address"], kwargs["signature"]
-        )
+        with NODE_SLOTS:
+            is_valid = client.validate_signature(
+                kwargs["message"], kwargs["address"], kwargs["signature"]
+            )
         if not is_valid:
             return Response(False, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response(True, status=status.HTTP_200_OK)
@@ -90,7 +95,9 @@ class SmartContractDataView(GenericAPIView):
     def post(self, request, *args, **kwargs):
 
         try:
-            data = client.nft_data(payload=request.data)
+            payload = request.data
+            with TRANSFER_SLOTS:
+                data = client.nft_data(payload=payload)
         except UnsafeContractUid as e:
             logging.getLogger(__name__).warning(
                 "Refused mint naming its own SmartContractUID %r", e.contract_uid
@@ -123,9 +130,10 @@ class SmartContractDataView(GenericAPIView):
 class NftTransferDataView(GenericAPIView):
     def post(self, request, *args, **kwargs):
 
-        data = client.nft_transfer_data(
-            id=kwargs["id"], address=kwargs["address"], locator=kwargs["locator"]
-        )
+        with NODE_SLOTS:
+            data = client.nft_transfer_data(
+                id=kwargs["id"], address=kwargs["address"], locator=kwargs["locator"]
+            )
 
         if not data:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -136,9 +144,10 @@ class NftTransferDataView(GenericAPIView):
 class NftEvolveDataView(GenericAPIView):
     def post(self, request, *args, **kwargs):
 
-        data = client.nft_evolve_data(
-            id=kwargs["id"], address=kwargs["address"], next_state=kwargs["next_state"]
-        )
+        with NODE_SLOTS:
+            data = client.nft_evolve_data(
+                id=kwargs["id"], address=kwargs["address"], next_state=kwargs["next_state"]
+            )
 
         if not data:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -148,7 +157,8 @@ class NftEvolveDataView(GenericAPIView):
 
 class NftBurnDataView(GenericAPIView):
     def post(self, request, *args, **kwargs):
-        data = client.nft_burn_data(id=kwargs["id"], address=kwargs["address"])
+        with NODE_SLOTS:
+            data = client.nft_burn_data(id=kwargs["id"], address=kwargs["address"])
         if not data:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response(data, status=status.HTTP_200_OK)
@@ -156,7 +166,8 @@ class NftBurnDataView(GenericAPIView):
 
 class LocatorsView(GenericAPIView):
     def get(self, request, *args, **kwargs):
-        data = client.get_locators(id=kwargs["id"])
+        with NODE_SLOTS:
+            data = client.get_locators(id=kwargs["id"])
         if not data:
             return Response({}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response(data, status=status.HTTP_200_OK)
@@ -165,11 +176,12 @@ class LocatorsView(GenericAPIView):
 class BeaconUploadRequestView(GenericAPIView):
     def get(self, request, *args, **kwargs):
 
-        locator = client.beacon_upload_request(
-            id=kwargs["id"],
-            to_address=kwargs["to_address"],
-            signature=kwargs["signature"],
-        )
+        with NODE_SLOTS:
+            locator = client.beacon_upload_request(
+                id=kwargs["id"],
+                to_address=kwargs["to_address"],
+                signature=kwargs["signature"],
+            )
 
         if locator:
             return Response(
@@ -188,12 +200,13 @@ class BeaconAssetsView(GenericAPIView):
         sc_id = kwargs["id"]
 
         try:
-            success, answer = client.get_beacon_assets(
-                id=sc_id,
-                locators=kwargs["locators"],
-                address=kwargs["address"],
-                signature=kwargs["signature"],
-            )
+            with NODE_SLOTS:
+                success, answer = client.get_beacon_assets(
+                    id=sc_id,
+                    locators=kwargs["locators"],
+                    address=kwargs["address"],
+                    signature=kwargs["signature"],
+                )
         except (RBXException, requests.RequestException) as e:
             # Not str(e): a requests error names the shop node's address.
             return Response(
@@ -216,7 +229,8 @@ class WithdrawVbtcView(GenericAPIView):
     def post(self, request, *args, **kwargs):
         data = request.data
 
-        result = client.withdraw_btc(data)
+        with NODE_SLOTS:
+            result = client.withdraw_btc(data)
 
         if result:
             return Response(
