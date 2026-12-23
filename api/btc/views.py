@@ -766,6 +766,7 @@ class VbtcV2WithdrawCompletePrepareView(GenericAPIView):
 
 import json as _json
 import threading
+import time
 import uuid
 
 from django.core.cache import cache as _cache
@@ -784,8 +785,53 @@ FROST_JOB_TTL = 60 * 60
 # wallet timeout turned a fully signed withdrawal into "contact support"
 # (2026-08-13, Issue #3).
 FROST_JOB_RESULT_TTL = 24 * 60 * 60
-# Backwards-compat alias (old name, same terminal semantics).
-FROST_JOB_FAILED_TTL = FROST_JOB_RESULT_TTL
+# Seconds to wait before each further attempt to store a finished job.
+FROST_JOB_STORE_PAUSES = (0.5, 1, 2, 4)
+
+
+def _store_frost_result(job_id, job):
+    """Keep a finished job for the status route, trying again when the cache
+    does not take it. Never raises: a job that cannot be stored stays pending,
+    and the status route finds a signed one through its withdrawal row."""
+    value = _json.dumps(job)
+    for pause in (*FROST_JOB_STORE_PAUSES, None):
+        try:
+            _cache.set(f"{FROST_JOB_PREFIX}{job_id}", value, FROST_JOB_RESULT_TTL)
+            return
+        except Exception as e:
+            logging.warning(f"Could not store FROST job {job_id}: {e}")
+        if pause is not None:
+            time.sleep(pause)
+    logging.error(f"FROST job {job_id} finished as {job['status']} but could not be stored")
+
+
+def _signed_frost_result(job):
+    """The result of a job still marked pending whose signing is recorded on
+    its withdrawal, or None. Only a signing after the job started counts: an
+    earlier one belongs to an earlier job."""
+    if not job.get("started_at"):
+        return None
+    try:
+        withdrawal = (
+            VbtcV2WithdrawalRequest.objects.filter(
+                request_transaction__hash=job["withdrawal_request_hash"],
+                token__sc_identifier=job["sc_identifier"],
+                signed_at__gte=datetime.fromisoformat(job["started_at"]),
+            )
+            .exclude(signed_btc_tx_hex="")
+            .first()
+        )
+    except Exception as e:
+        logging.warning(f"Could not look up the signing of a pending FROST job: {e}")
+        return None
+    if withdrawal is None:
+        return None
+    return {
+        "Success": True,
+        "SignedBTCTxHex": withdrawal.signed_btc_tx_hex,
+        "SmartContractUID": job["sc_identifier"],
+        "WithdrawalRequestHash": job["withdrawal_request_hash"],
+    }
 
 
 def _mark_withdrawal_signed(withdrawal_request_hash, signed_btc_tx_hex, sc_identifier=None):
@@ -918,7 +964,16 @@ class VbtcV2WithdrawCompleteExecuteView(GenericAPIView):
                 )
 
         job_id = str(uuid.uuid4())
-        _cache.set(f"{FROST_JOB_PREFIX}{job_id}", _json.dumps({"status": "pending"}), FROST_JOB_TTL)
+        _cache.set(
+            f"{FROST_JOB_PREFIX}{job_id}",
+            _json.dumps({
+                "status": "pending",
+                "started_at": timezone.now().isoformat(),
+                "sc_identifier": payload["SmartContractUID"],
+                "withdrawal_request_hash": payload["WithdrawalRequestHash"],
+            }),
+            FROST_JOB_TTL,
+        )
 
         def _run_frost():
             try:
@@ -930,11 +985,7 @@ class VbtcV2WithdrawCompleteExecuteView(GenericAPIView):
                         result.get("SignedBTCTxHex") or "",
                         payload.get("SmartContractUID"),
                     )
-                    _cache.set(
-                        f"{FROST_JOB_PREFIX}{job_id}",
-                        _json.dumps({"status": "complete", "result": result}),
-                        FROST_JOB_RESULT_TTL,
-                    )
+                    _store_frost_result(job_id, {"status": "complete", "result": result})
                 else:
                     message = result.get("Message", "FROST signing failed")
                     logging.error(
@@ -948,22 +999,14 @@ class VbtcV2WithdrawCompleteExecuteView(GenericAPIView):
                     # The whole result is kept so the status view can serve the
                     # CLI's structured diagnostics (FailureCode, Retryable,
                     # ValidatorFailures, ...) — null on pre-ceremony failures.
-                    _cache.set(
-                        f"{FROST_JOB_PREFIX}{job_id}",
-                        _json.dumps({"status": "failed", "message": message, "result": result}),
-                        FROST_JOB_FAILED_TTL,
-                    )
+                    _store_frost_result(job_id, {"status": "failed", "message": message, "result": result})
             except Exception as e:
                 logging.error(
                     f"FROST job {job_id} raised for "
                     f"{payload['SmartContractUID']} "
                     f"(request {payload['WithdrawalRequestHash']}): {e}"
                 )
-                _cache.set(
-                    f"{FROST_JOB_PREFIX}{job_id}",
-                    _json.dumps({"status": "failed", "message": str(e)}),
-                    FROST_JOB_FAILED_TTL,
-                )
+                _store_frost_result(job_id, {"status": "failed", "message": str(e)})
             finally:
                 # This thread opens its own connection when the withdrawal is
                 # marked; nothing else will ever close it. Closed outright:
@@ -993,7 +1036,10 @@ class VbtcV2WithdrawCompleteStatusView(GenericAPIView):
         job = _json.loads(raw)
 
         if job["status"] == "pending":
-            return Response({"success": True, "status": "pending"})
+            result = _signed_frost_result(job)
+            if result is None:
+                return Response({"success": True, "status": "pending"})
+            job = {"status": "complete", "result": result}
 
         # Neither terminal state is deleted on read. Deleting turned a second
         # poll into a 404 the client could not tell apart from an expired or

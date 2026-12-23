@@ -3,6 +3,7 @@
 import inspect
 import io
 import itertools
+import json
 import socket
 import threading
 import time
@@ -15,6 +16,7 @@ import requests
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase, TestCase, override_settings
+from django.utils import timezone
 from rest_framework.exceptions import Throttled
 
 from api.media.views import S3_CONFIG
@@ -22,7 +24,8 @@ from api.slots import LOOKUP_SLOTS, NODE_SLOTS, SEND_SLOTS, TRANSFER_SLOTS, Slot
 from project.utils import safe_fetch
 from project.utils.safe_fetch import FetchFailed, fetch_budget, fetch_to_file
 from rbx import client
-from rbx.tests import make_token
+from rbx.models import Transaction, VbtcV2WithdrawalRequest
+from rbx.tests import _InlineThread, add_withdrawal, make_block, make_token, make_tx
 
 GUNICORN_TIMEOUT = 30
 
@@ -517,6 +520,93 @@ class BusyViewTests(TestCase):
         self.assertIs(s3.call_args.kwargs["config"], S3_CONFIG)
         attempts = S3_CONFIG.retries["total_max_attempts"]
         self.assertLess(attempts * (S3_CONFIG.connect_timeout + S3_CONFIG.read_timeout), GUNICORN_TIMEOUT)
+
+
+class SignedWithdrawalJobTests(TestCase):
+    """A finished signing reaches the wallet even when the cache does not take it."""
+
+    URL = "/api/btc/vbtc-v2/withdraw/complete/"
+    PAYLOAD = {
+        "sc_identifier": "sc:signed", "withdrawal_request_hash": "w-req", "owner_address": "O",
+        "session_id": "s", "start_signature": "s", "start_timestamp": 1,
+        "share_distribution_signature": "s", "share_distribution_timestamp": 1,
+        "amount": "0.0001", "btc_destination": "bc1p",
+    }
+    RESULT = {
+        "Success": True, "SignedBTCTxHex": "0200", "SmartContractUID": "sc:signed", "WithdrawalRequestHash": "w-req",
+    }
+    COMPLETE = {
+        "success": True, "status": "complete", "signed_btc_tx_hex": "0200",
+        "sc_identifier": "sc:signed", "withdrawal_request_hash": "w-req",
+    }
+    PENDING = {"success": True, "status": "pending"}
+
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.withdrawal = add_withdrawal(
+            make_token(sc_identifier="sc:signed"),
+            make_tx(make_block(height=1000), "w-req", Transaction.Type.VBTC_V2_WITHDRAWAL_REQUEST),
+            "O", "0.0001", VbtcV2WithdrawalRequest.Status.REQUESTED,
+        )
+
+    def _execute(self, failures=0, result=RESULT):
+        """Run a job to its end, with a cache that refuses its first `failures` results.
+
+        Returns the job id, what the cache was asked to store and the pauses between."""
+        stored, real = [], cache.set
+
+        def store(key, value, ttl):
+            status = json.loads(value)["status"]
+            if status != "pending":
+                stored.append(status)
+                if len(stored) <= failures:
+                    raise ConnectionError("cache down")
+            return real(key, value, ttl)
+
+        with patch("api.btc.views.threading.Thread", _InlineThread), patch("api.btc.views.connection"), \
+                patch("api.btc.views.execute_complete_withdrawal", return_value=result), \
+                patch("api.btc.views._cache", SimpleNamespace(set=store)), \
+                patch("api.btc.views.time.sleep") as sleep:
+            response = self.client.post(f"{self.URL}execute/", self.PAYLOAD, content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        return response.json()["job_id"], stored, sleep.call_count
+
+    def _status(self, job_id):
+        response = self.client.get(f"{self.URL}status/{job_id}/")
+        return response.status_code, response.json()
+
+    def test_a_result_the_cache_refuses_once_is_stored_again(self):
+        with self.assertLogs(level="WARNING"):
+            job_id, stored, pauses = self._execute(failures=1)
+        self.assertEqual((stored, pauses), (["complete", "complete"], 1))
+        VbtcV2WithdrawalRequest.objects.update(signed_btc_tx_hex="")
+        self.assertEqual(self._status(job_id), (200, self.COMPLETE))
+
+    def test_a_result_the_cache_never_takes_comes_from_the_withdrawal(self):
+        with self.assertLogs(level="ERROR") as logs:
+            job_id, stored, pauses = self._execute(failures=1000)
+        self.assertEqual((set(stored), pauses), ({"complete"}, len(stored) - 1))
+        self.assertIn("could not be stored", logs.output[-1])
+        self.assertEqual(self._status(job_id), (200, self.COMPLETE))
+
+    def test_a_signing_from_before_the_job_is_not_its_result(self):
+        self.withdrawal.signed_btc_tx_hex = "0100"
+        self.withdrawal.signed_at = timezone.now()
+        self.withdrawal.save()
+        with self.assertLogs(level="ERROR"):
+            job_id, _, _ = self._execute(failures=1000, result={"Success": False, "Message": "no"})
+        self.assertEqual(self._status(job_id), (200, self.PENDING))
+
+    def test_a_pending_job_without_a_start_time_stays_pending(self):
+        cache.set("frost_job:old", json.dumps({"status": "pending"}), 60)
+        self.assertEqual(self._status("old"), (200, self.PENDING))
+
+    def test_a_failed_signing_answers_as_before(self):
+        with self.assertLogs(level="ERROR"):
+            job_id, stored, _ = self._execute(result={"Success": False, "Message": "no"})
+        status, body = self._status(job_id)
+        self.assertEqual((stored, status, body["status"], body["message"]), (["failed"], 500, "failed", "no"))
 
 
 class CompileDataTests(TestCase):
