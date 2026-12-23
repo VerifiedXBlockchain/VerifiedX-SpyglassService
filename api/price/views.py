@@ -13,7 +13,7 @@ class CurrentPriceView(GenericAPIView):
 
     def get(self, request, *args, **kwargs):
         url = "https://www.bitrue.com/api/v1/ticker/price?symbol=RBXUSDT"
-        response = requests.get(url=url)
+        response = requests.get(url=url, timeout=(3, 5))
         data = response.json()
 
         price = data["price"]
