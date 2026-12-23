@@ -1,8 +1,10 @@
+import logging
 import os
 import subprocess
 
 
 from celery import Celery
+from celery.signals import beat_init
 
 from project import __name__
 
@@ -62,6 +64,18 @@ def setup_periodic_tasks(sender, **kwargs):
         sender.add_periodic_task(3 * 60, health_check.s(), name="Health Check")
 
 
+@beat_init.connect
+def queue_first_refreshes(**kwargs):
+    """Beat waits a full interval before the first run of an entry; the
+    stored figures should not wait that long after a deploy. The schedule
+    starts whether or not these could be queued."""
+    try:
+        for task in (refresh_circulation, refresh_stats, refresh_cli_version):
+            task.apply_async(expires=60)
+    except Exception:
+        logging.exception("Queueing the first refreshes failed; the schedule runs them")
+
+
 @app.task(queue="blocks_queue")
 def sync_the_blocks():
     from django.core import management
@@ -84,6 +98,18 @@ def _one_at_a_time(task, refresh):
         cache.delete(key)
 
 
+def _with_query_limit(task, refresh):
+    """Run the refresh in a transaction whose queries Postgres cancels a
+    little before the task's soft time limit, which cannot interrupt a query
+    that is running. The setting ends with the transaction."""
+    from django.db import connection, transaction
+
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("SET LOCAL statement_timeout = %s", [(task.soft_time_limit - 10) * 1000])
+        refresh()
+
+
 @app.task(bind=True, soft_time_limit=8, time_limit=20)
 def refresh_network_metrics(self):
     from django.core import management
@@ -95,14 +121,22 @@ def refresh_network_metrics(self):
 def refresh_circulation(self):
     from django.core import management
 
-    _one_at_a_time(self, lambda: management.call_command("sync_circulation"))
+    from rbx.views import stats_rows_missing
+
+    _one_at_a_time(
+        self, lambda: _with_query_limit(self, lambda: management.call_command("sync_circulation"))
+    )
+    # The stats rows are only in the cache: when it was emptied, they do not
+    # wait for their own, longer interval.
+    if stats_rows_missing():
+        refresh_stats.apply_async(expires=60)
 
 
 @app.task(bind=True, soft_time_limit=120, time_limit=150)
 def refresh_stats(self):
     from rbx.views import refresh_stats_rows
 
-    _one_at_a_time(self, refresh_stats_rows)
+    _one_at_a_time(self, lambda: _with_query_limit(self, refresh_stats_rows))
 
 
 @app.task(bind=True, soft_time_limit=30, time_limit=45)

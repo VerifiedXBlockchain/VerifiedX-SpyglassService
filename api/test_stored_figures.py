@@ -7,10 +7,11 @@ from pathlib import Path
 from unittest import mock
 
 import requests
+from celery.signals import beat_init
 from django.conf import settings
 from django.core.cache import cache
-from django.db import connection
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.db import OperationalError, connection
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -130,7 +131,10 @@ class StoredFigureRouteTests(TestCase):
             (circulation["lifetime_supply"], circulation["cli_version"]), (372000000, "5.0.1.xxx-beta")
         )
         self.assertIsNone(self.client.get("/api/network-metrics/").json()["block_last_received"])
-        self.assertContains(self.client.get("/vfx/stats/"), "Live Stats")
+        stats = self.client.get("/vfx/stats/")
+        self.assertContains(stats, "Live Stats")
+        self.assertNotIn("Cache-Control", stats)
+        self.assertNotIn("Expires", stats)
 
     def test_stats_are_the_same_rows_for_every_query_string(self):
         make_tx(make_block(1), "a", Transaction.Type.TX)
@@ -204,6 +208,96 @@ class RefreshTests(TestCase):
             self.assertRaises(RuntimeError, schedule.refresh_circulation)
             self.assertEqual(sync.call_count, 2)
         self.assertIsNone(cache.get(key))
+
+    def test_a_run_holds_the_lock_for_the_hard_time_limit(self):
+        for task, refresh in (
+            (schedule.refresh_network_metrics, "rbx.management.commands.sync_network_metrics.sync_network_metrics"),
+            (schedule.refresh_circulation, "rbx.management.commands.sync_circulation.sync_circulation"),
+            (schedule.refresh_stats, "rbx.views.refresh_stats_rows"),
+            (schedule.refresh_cli_version, "api.views.refresh_cli_version"),
+        ):
+            key = f"running:{task.name}"
+            left = []
+            with mock.patch(refresh, side_effect=lambda: left.append(cache.ttl(key))):
+                task()
+            self.assertEqual(len(left), 1, task.name)
+            self.assertGreaterEqual(left[0], task.time_limit - 2)
+            self.assertLessEqual(left[0], task.time_limit)
+            self.assertEqual(cache.ttl(key), 0)
+
+    def test_missing_stats_rows_are_queued_with_the_circulation(self):
+        with mock.patch.object(schedule.refresh_stats, "apply_async") as queue:
+            schedule.refresh_circulation()
+            queue.assert_called_once_with(expires=60)
+
+            schedule.refresh_stats()
+            schedule.refresh_circulation()
+            queue.assert_called_once()
+
+
+class QueryLimitTests(TransactionTestCase):
+    SUMS = (
+        (schedule.refresh_circulation, "rbx.management.commands.sync_circulation.sync_circulation"),
+        (schedule.refresh_stats, "rbx.views.refresh_stats_rows"),
+    )
+
+    def setUp(self):
+        cache.clear()
+
+    def limit(self):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'")
+            return cursor.fetchone()[0]
+
+    def test_the_sums_have_a_limit_that_ends_with_them(self):
+        before = self.limit()
+        for task, refresh in self.SUMS:
+            seen = []
+            with mock.patch(refresh, side_effect=lambda: seen.append(self.limit())):
+                task()
+            self.assertEqual(seen, [(task.soft_time_limit - 10) * 1000])
+            self.assertEqual(self.limit(), before)
+
+            with mock.patch(refresh, side_effect=RuntimeError):
+                self.assertRaises(RuntimeError, task)
+            self.assertEqual(self.limit(), before)
+
+    def test_a_query_over_the_limit_is_cancelled_and_the_figures_stay(self):
+        store_figures()
+        before = self.limit()
+
+        def slow():
+            Circulation.objects.update(balance=0)
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_sleep(5)")
+
+        for task, refresh in self.SUMS:
+            with mock.patch(refresh, side_effect=slow), mock.patch.object(task, "soft_time_limit", 10.05):
+                with self.assertRaisesMessage(OperationalError, "statement timeout"):
+                    task()
+            self.assertEqual(self.limit(), before)
+            self.assertEqual(Circulation.load().balance, Decimal("199999000.5"))
+            self.assertIsNone(cache.get(f"running:{task.name}"))
+
+
+class BeatStartTests(SimpleTestCase):
+    TASKS = ("refresh_circulation", "refresh_stats", "refresh_cli_version")
+
+    def start(self, **behaviour):
+        patches = [mock.patch.object(getattr(schedule, name), "apply_async", **behaviour) for name in self.TASKS]
+        queued = [patch.start() for patch in patches]
+        self.addCleanup(lambda: [patch.stop() for patch in patches])
+        beat_init.send(sender=None)
+        return queued
+
+    def test_the_figures_are_queued_when_beat_starts(self):
+        for queue in self.start():
+            queue.assert_called_once_with(expires=60)
+
+    def test_a_broker_that_does_not_answer_is_logged(self):
+        with self.assertLogs("root", level="ERROR") as logs:
+            self.start(side_effect=ConnectionError)
+        self.assertIn("first refreshes", logs.output[0])
 
 
 class ScheduleTests(SimpleTestCase):

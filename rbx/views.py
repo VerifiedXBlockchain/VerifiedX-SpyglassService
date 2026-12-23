@@ -108,10 +108,15 @@ def refresh_stats_rows():
     cache.set(STATS_ROWS_CACHE_KEY, stats_rows(), STATS_ROWS_CACHE_SECONDS)
 
 
+def stats_rows_missing():
+    return cache.get(STATS_ROWS_CACHE_KEY) is None
+
+
 def stats_view(request):
-    """The stored rows, the same for every query string; an empty table
-    until the first refresh."""
-    rows = cache.get(STATS_ROWS_CACHE_KEY) or []
-    response = render(request, "stats.html", context={"rows": rows})
-    patch_response_headers(response, settings.CACHE_TIMEOUT_DEFAULT)
+    """The stored rows, the same for every query string; an empty table,
+    which clients are not told to keep, until the first refresh."""
+    rows = cache.get(STATS_ROWS_CACHE_KEY)
+    response = render(request, "stats.html", context={"rows": rows or []})
+    if rows is not None:
+        patch_response_headers(response, settings.CACHE_TIMEOUT_DEFAULT)
     return response
