@@ -9,7 +9,7 @@ services:
     run: "env PGOPTIONS=-cstatement_timeout=28000 gunicorn --worker-class gthread --workers 3 --threads 14 --keep-alive 0 project.wsgi --log-file -"
   - name: default-worker
     type: worker
-    run: "celery --app=project worker --queues=default --hostname=default_worker@%h --without-heartbeat --without-gossip --without-mingle --loglevel=DEBUG"
+    run: "celery --app=project worker --queues=default --hostname=default_worker@%h --concurrency=3 --without-heartbeat --without-gossip --without-mingle --loglevel=DEBUG"
   - name: blocks-worker
     type: worker
     run: "celery --app=project worker --queues=blocks_queue --hostname=blocks_worker@%h --concurrency=1 --without-heartbeat --without-gossip --without-mingle --loglevel=DEBUG"
