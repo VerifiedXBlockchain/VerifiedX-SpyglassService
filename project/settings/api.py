@@ -5,6 +5,8 @@ API_DEFAULT_LIMIT = ENV.int("API_DEFAULT_LIMIT", default=10)
 API_MAX_LIMIT = ENV.int("API_MAX_LIMIT", default=100)
 API_THROTTLE_ENABLED = ENV.bool("API_THROTTLE_ENABLED", default=True)
 API_AUTH_REQUIRED = ENV.bool("API_AUTH_REQUIRED", default=True)
+# The proxies in front of the service that write X-Forwarded-For: the ingress.
+NUM_PROXIES = ENV.int("NUM_PROXIES", default=1)
 # Django REST Framework
 # https://www.django-rest-framework.org
 
@@ -32,6 +34,7 @@ REST_FRAMEWORK = {
         "anon": ENV.str("API_THROTTLE_RATE", default="300/min"),
         "user": ENV.str("API_THROTTLE_RATE", default="300/min"),
     },
+    "NUM_PROXIES": NUM_PROXIES,
     "URL_FORMAT_OVERRIDE": None,
     "COERCE_DECIMAL_TO_STRING": False,
     # A JSON 500 for an unhandled error instead of Django's HTML page.
