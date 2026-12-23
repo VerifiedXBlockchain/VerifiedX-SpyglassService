@@ -67,7 +67,8 @@ class UploadAssetView(GenericAPIView):
             filename = request.FILES["file"].name
             key = f"{bucket_directory}/{filename}"
 
-            s3 = boto3.client(
+            # A session of its own: boto3's shared one is not safe under threads.
+            s3 = boto3.session.Session().client(
                 "s3",
                 aws_access_key_id=access_key,
                 aws_secret_access_key=secret_key,

@@ -25,7 +25,7 @@ def init_crypto_dot_com_payment(amount, currency, description):
     data = {"amount": 10000, "currency": "USD", "description": "Product Name"}
 
     response = requests.post(
-        url, data=data, auth=(settings.CRYPTO_DOT_COM_SECRET_KEY, "")
+        url, data=data, auth=(settings.CRYPTO_DOT_COM_SECRET_KEY, ""), timeout=(3, 20)
     )
 
     print(response.text)
